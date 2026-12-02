@@ -378,11 +378,16 @@ export async function generateUnifiedAnswer(
           }
           parts.push({ text: userPrompt });
 
-          const resp = await client.models.generateContent({
-            model,
-            contents: { parts },
-            config: { systemInstruction },
-          });
+          const resp = await Promise.race([
+            client.models.generateContent({
+              model,
+              contents: { parts },
+              config: { systemInstruction },
+            }),
+            new Promise<never>((_, reject) =>
+              setTimeout(() => reject(new Error(`Gemini ${model} timed out after 14s`)), 14000)
+            ),
+          ]);
 
           const text = (resp.text || '').trim();
           if (text) {
