@@ -1,0 +1,10 @@
+{
+  "name": "CampusConnect",
+  "description": "Intelligent academic ecosystem connecting students, faculty, and administrators with a page-aware AI textbook reader, structured learning tools, and institutional governance.",
+  "requestFramePermissions": [
+    "microphone"
+  ],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
