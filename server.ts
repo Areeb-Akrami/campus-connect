@@ -136,6 +136,8 @@ const DATA_FILE = path.join(DATA_DIR, 'campusconnect.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const TMP_UPLOADS_DIR = path.join(DATA_DIR, 'tmp-uploads');
 const CHUNKS_DIR = path.join(DATA_DIR, 'chunks');
+const SUBMISSIONS_DIR = path.join(DATA_DIR, 'submissions');
+const MAX_SUBMISSION_FILE_BYTES = 20 * 1024 * 1024; // 20 MB cap for PDF / image assignment uploads
 const CHUNK_UPLOAD_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks stay safely under Cloud Run's 32 MB request limit
 
 interface PendingPdfUpload {
@@ -225,6 +227,50 @@ const pdfUpload = multer({
   },
 });
 
+const assignmentUpload = multer({
+  storage: multer.memoryStorage(),
+  limits: {
+    fileSize: MAX_SUBMISSION_FILE_BYTES,
+    files: 1,
+  },
+});
+
+function detectAssignmentAttachmentType(
+  buffer: Buffer,
+  originalName: string,
+  mimeType: string
+): { ext: string; mimeType: string } | null {
+  const lowerName = (originalName || '').toLowerCase();
+  const lowerMime = (mimeType || '').toLowerCase();
+
+  if (hasPdfMagicBytes(buffer.subarray(0, 1024)) || (lowerName.endsWith('.pdf') && hasPdfMagicBytes(buffer))) {
+    return { ext: '.pdf', mimeType: 'application/pdf' };
+  }
+  if (
+    buffer.length >= 8 &&
+    buffer[0] === 0x89 &&
+    buffer[1] === 0x50 &&
+    buffer[2] === 0x4e &&
+    buffer[3] === 0x47
+  ) {
+    return { ext: '.png', mimeType: 'image/png' };
+  }
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) {
+    return { ext: '.jpg', mimeType: 'image/jpeg' };
+  }
+  if (
+    buffer.length >= 12 &&
+    buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+    buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+  ) {
+    return { ext: '.webp', mimeType: 'image/webp' };
+  }
+  if (lowerMime === 'application/pdf' && lowerName.endsWith('.pdf')) {
+    return null;
+  }
+  return null;
+}
+
 function persistDocumentArtifacts(
   docId: string,
   pdfSource: Buffer | { sourcePath: string } | null,
@@ -287,6 +333,19 @@ function loadState(): CampusStateSnapshot {
         // Hydrate Exam Intelligence dataset seamlessly for pre-existing local snapshots
         if (!parsed.examIntelligence || !Array.isArray(parsed.examIntelligence.pyqPapers)) {
           parsed.examIntelligence = createInitialExamIntelligenceState();
+        }
+        // Ensure Doubt Exchange remains anonymous for all student posts and replies
+        if (Array.isArray(parsed.doubts)) {
+          for (const d of parsed.doubts) {
+            d.authorName = 'Anonymous Student';
+            if (Array.isArray(d.replies)) {
+              for (const rep of d.replies) {
+                if (rep.authorRole !== 'teacher' && rep.authorRole !== 'admin') {
+                  rep.authorName = 'Anonymous Student';
+                }
+              }
+            }
+          }
         }
         return parsed;
       }
@@ -1959,29 +2018,124 @@ async function startServer() {
   });
 
   app.post('/api/assignments/:id/submit', (req, res) => {
-    const { studentId, submissionText = '', fileName = '' } = req.body || {};
-    const student = state.users.find((u) => u.id === studentId);
-    const assignment = state.assignments.find((a) => a.id === req.params.id);
-    if (!student || !assignment) return res.status(404).json({ error: 'Assignment or student not found.' });
-    if (!submissionText.trim()) return res.status(400).json({ error: 'Provide submission notes or answer text.' });
+    const handleSubmission = () => {
+      const { studentId, submissionText = '', fileName = '' } = req.body || {};
+      const student = state.users.find((u) => u.id === studentId);
+      const assignment = state.assignments.find((a) => a.id === req.params.id);
+      if (!student || !assignment) {
+        return res.status(404).json({ error: 'Assignment or student not found.' });
+      }
 
-    const prevVersions = state.submissions.filter(
-      (s) => s.assignmentId === assignment.id && s.studentId === student.id
-    );
-    const subm = {
-      id: `subm-${Date.now()}`,
-      assignmentId: assignment.id,
-      studentId: student.id,
-      studentName: student.fullName,
-      submissionText: submissionText.trim(),
-      fileName: fileName.trim() || `${student.rollOrEmployeeId}_submission.pdf`,
-      version: prevVersions.length + 1,
-      status: 'submitted' as const,
-      submittedAt: new Date().toISOString(),
+      const uploadedFile = (req as express.Request & { file?: Express.Multer.File }).file;
+      if (!String(submissionText || '').trim() && !uploadedFile) {
+        return res
+          .status(400)
+          .json({ error: 'Provide submission notes or attach a PDF / image file.' });
+      }
+
+      const submId = `subm-${Date.now()}`;
+      let savedFileName = String(fileName || '').trim();
+      let attachmentUrl: string | undefined;
+      let attachmentMimeType: string | undefined;
+      let attachmentSizeBytes: number | undefined;
+
+      if (uploadedFile) {
+        const detected = detectAssignmentAttachmentType(
+          uploadedFile.buffer,
+          uploadedFile.originalname,
+          uploadedFile.mimetype
+        );
+        if (!detected) {
+          return res.status(400).json({
+            error: 'Unsupported attachment. Upload a valid PDF or image (PNG, JPG, WEBP).',
+          });
+        }
+        fs.mkdirSync(SUBMISSIONS_DIR, { recursive: true });
+        const diskName = `${submId}${detected.ext}`;
+        const diskPath = path.resolve(SUBMISSIONS_DIR, diskName);
+        if (!diskPath.startsWith(SUBMISSIONS_DIR + path.sep)) {
+          return res.status(400).json({ error: 'Invalid submission path.' });
+        }
+        fs.writeFileSync(diskPath, uploadedFile.buffer);
+        savedFileName =
+          path.basename(uploadedFile.originalname || `${student.rollOrEmployeeId}_submission${detected.ext}`)
+            .replace(/[^A-Za-z0-9._-]/g, '_') || diskName;
+        attachmentUrl = `/api/submissions/${encodeURIComponent(submId)}/file`;
+        attachmentMimeType = detected.mimeType;
+        attachmentSizeBytes = uploadedFile.size;
+      }
+
+      const prevVersions = state.submissions.filter(
+        (s) => s.assignmentId === assignment.id && s.studentId === student.id
+      );
+      const subm = {
+        id: submId,
+        assignmentId: assignment.id,
+        studentId: student.id,
+        studentName: student.fullName,
+        submissionText:
+          String(submissionText || '').trim() ||
+          (savedFileName ? `Uploaded attachment: ${savedFileName}` : ''),
+        fileName: savedFileName || `${student.rollOrEmployeeId}_submission.pdf`,
+        ...(attachmentUrl
+          ? { attachmentUrl, attachmentMimeType, attachmentSizeBytes }
+          : {}),
+        version: prevVersions.length + 1,
+        status: 'submitted' as const,
+        submittedAt: new Date().toISOString(),
+      };
+      state.submissions.unshift(subm);
+      persistState();
+      return res.status(201).json({ submission: subm });
     };
-    state.submissions.unshift(subm);
-    persistState();
-    return res.status(201).json({ submission: subm });
+
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (contentType.includes('multipart/form-data')) {
+      assignmentUpload.single('file')(req, res, (uploadErr: unknown) => {
+        if (uploadErr) {
+          const msg =
+            uploadErr instanceof multer.MulterError && uploadErr.code === 'LIMIT_FILE_SIZE'
+              ? `Attachment exceeds the ${Math.round(MAX_SUBMISSION_FILE_BYTES / (1024 * 1024))} MB limit.`
+              : uploadErr instanceof Error
+                ? uploadErr.message
+                : 'Assignment attachment upload failed.';
+          return res.status(400).json({ error: msg });
+        }
+        return handleSubmission();
+      });
+      return;
+    }
+    return handleSubmission();
+  });
+
+  app.get('/api/submissions/:id/file', (req, res) => {
+    const rawId = String(req.params.id || '');
+    if (!/^subm-[A-Za-z0-9_-]{3,40}$/.test(rawId)) {
+      return res.status(400).json({ error: 'Invalid submission identifier.' });
+    }
+    const subm = state.submissions.find((s) => s.id === rawId);
+    if (!subm) {
+      return res.status(404).json({ error: 'Submission not found.' });
+    }
+    const candidates = ['.pdf', '.png', '.jpg', '.webp'];
+    for (const ext of candidates) {
+      const candidatePath = path.resolve(SUBMISSIONS_DIR, `${rawId}${ext}`);
+      if (candidatePath.startsWith(SUBMISSIONS_DIR + path.sep) && fs.existsSync(candidatePath)) {
+        const mime =
+          ext === '.pdf'
+            ? 'application/pdf'
+            : ext === '.png'
+              ? 'image/png'
+              : ext === '.webp'
+                ? 'image/webp'
+                : 'image/jpeg';
+        const safeName = (subm.fileName || `${rawId}${ext}`).replace(/[^A-Za-z0-9._-]/g, '_');
+        res.setHeader('Content-Type', mime);
+        res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
+        return res.sendFile(candidatePath);
+      }
+    }
+    return res.status(404).json({ error: 'Submission attachment file not found.' });
   });
 
   app.post('/api/submissions/:id/grade', (req, res) => {
@@ -2124,7 +2278,7 @@ async function startServer() {
   });
 
   app.post('/api/doubts', (req, res) => {
-    const { authorName, subjectCode = 'CS501', title = '', body = '' } = req.body || {};
+    const { subjectCode = 'CS501', title = '', body = '' } = req.body || {};
     if (!title.trim() || !body.trim()) {
       return res.status(400).json({ error: 'Enter a doubt title and detailed question.' });
     }
@@ -2136,7 +2290,8 @@ async function startServer() {
     const post = {
       id: `doubt-${Date.now()}`,
       subjectCode,
-      authorName: authorName || 'Student',
+      // Always preserve student anonymity in Doubt Exchange
+      authorName: 'Anonymous Student',
       title: title.trim(),
       body: body.trim(),
       isResolved: false,
@@ -2165,7 +2320,7 @@ async function startServer() {
     const isVerified = authorRole === 'teacher' || authorRole === 'admin';
     post.replies.push({
       id: `rep-${Date.now()}`,
-      authorName: authorName || 'Member',
+      authorName: isVerified ? authorName || 'Faculty' : 'Anonymous Student',
       authorRole,
       body: body.trim(),
       isVerified,

@@ -585,10 +585,10 @@ export const SEED_NOTIFICATIONS: NotificationItem[] = [
   },
   {
     id: 'notif-3',
-    title: '2 Flashcards Ready for Spaced Recall',
-    body: 'B+ Tree Occupancy Bound and TLB Effective Access Time are due today.',
+    title: 'AI Textbook Reader Ready for Semester V',
+    body: 'Ask page-grounded questions with extracted textbook diagrams.',
     priority: 'normal',
-    deepLink: '/student?tab=revision',
+    deepLink: '/student?tab=library',
     isRead: true,
     createdAt: '2026-11-18T20:00:00Z',
   },
@@ -771,7 +771,7 @@ export const SEED_DOUBTS: DoubtPost[] = [
   {
     id: 'doubt-1',
     subjectCode: 'CS501',
-    authorName: 'Priya Nair',
+    authorName: 'Anonymous Student',
     title: 'Why does a leaf split COPY up the middle key while an internal split PUSHES it up?',
     body: 'While implementing the order-4 B+ Tree assignment, I noticed that removing the median key from a leaf breaks range scans. Could someone clarify the exact rule?',
     isResolved: true,
@@ -797,7 +797,7 @@ export const SEED_DOUBTS: DoubtPost[] = [
   {
     id: 'doubt-2',
     subjectCode: 'CS502',
-    authorName: 'Kabir Sharma',
+    authorName: 'Anonymous Student',
     title: 'Does Belady Anomaly ever occur with the Clock replacement algorithm?',
     body: 'Section 6.2 says LRU is a stack algorithm, but Clock approximates LRU with a reference bit. Can Clock still show Belady Anomaly?',
     isResolved: false,

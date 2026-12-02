@@ -5,39 +5,29 @@ import {
   BarChart3,
   Bell,
   BookOpen,
-  Calendar,
   CalendarClock,
   CheckCircle2,
   ClipboardCheck,
   ClipboardList,
+  ExternalLink,
   FileSearch,
   FileSpreadsheet,
+  FileText,
   FileUp,
   Flame,
-  GitBranch,
-  Layers,
   LayoutDashboard,
   MessageSquare,
+  Paperclip,
   Repeat2,
-  RotateCcw,
   Search,
   Sparkles,
+  X,
 } from 'lucide-react';
 import { useCampus } from '../context/CampusContext';
-import { canAccessDocument, generateBalancedStudyBlocks } from '../lib/learningLogic';
+import { canAccessDocument } from '../lib/learningLogic';
 import { ExamIntelligenceHub, type ExamIntelligenceTabId } from './ExamIntelligenceHub';
 import { PdfUploadModal } from './PdfUploadModal';
 import { PortalShell, type NavItem, type NavSection } from './PortalShell';
-import type { KnowledgeNode } from '../types/campus';
-
-interface QuizQuestion {
-  id: string;
-  prompt: string;
-  options: string[];
-  correctIndex: number;
-  citation: string;
-  explanation: string;
-}
 
 export const StudentPortal: React.FC = () => {
   const navigate = useNavigate();
@@ -55,30 +45,14 @@ export const StudentPortal: React.FC = () => {
   // Assignment submission state
   const [submittingAssignmentId, setSubmittingAssignmentId] = useState<string | null>(null);
   const [submissionText, setSubmissionText] = useState('');
-  const [submissionFile, setSubmissionFile] = useState('');
+  const [submissionFile, setSubmissionFile] = useState<File | null>(null);
+  const [submissionUploading, setSubmissionUploading] = useState(false);
 
-  // Flashcard state
-  const [cardIndex, setCardIndex] = useState(0);
-  const [cardFlipped, setCardFlipped] = useState(false);
-
-  // Quiz coach state
-  const [quizDocId, setQuizDocId] = useState(state.documents[0]?.id || 'doc-dbms-internals');
-  const [quizLoading, setQuizLoading] = useState(false);
-  const [quizQuestions, setQuizQuestions] = useState<QuizQuestion[]>([]);
-  const [quizNotice, setQuizNotice] = useState('');
-  const [selectedAnswers, setSelectedAnswers] = useState<Record<string, number>>({});
-
-  // Knowledge graph selected node
-  const [selectedNode, setSelectedNode] = useState<KnowledgeNode>(state.knowledgeNodes[1] || state.knowledgeNodes[0]);
-
-  // Doubt exchange state
+  // Doubt exchange state (anonymous for students)
   const [doubtSubject, setDoubtSubject] = useState('CS501');
   const [doubtTitle, setDoubtTitle] = useState('');
   const [doubtBody, setDoubtBody] = useState('');
   const [replyDrafts, setReplyDrafts] = useState<Record<string, string>>({});
-
-  // Study planner daily hours
-  const [dailyHours, setDailyHours] = useState(3);
 
   const authorizedDocs = useMemo(
     () => state.documents.filter((d) => canAccessDocument(currentUser, d)),
@@ -99,15 +73,11 @@ export const StudentPortal: React.FC = () => {
   }, [authorizedDocs, libCategory, libSearch]);
 
   const unreadNotifCount = state.notifications.filter((n) => !n.isRead).length;
-  const activeCard = state.flashcards[cardIndex % Math.max(1, state.flashcards.length)];
 
   const navItems: NavItem[] = [
     { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="h-4 w-4" /> },
     { id: 'library', label: 'Subjects & Library', icon: <BookOpen className="h-4 w-4" /> },
     { id: 'assignments', label: 'Assignments', icon: <ClipboardList className="h-4 w-4" />, badge: state.assignments.length },
-    { id: 'planner', label: 'Study Planner', icon: <Calendar className="h-4 w-4" /> },
-    { id: 'revision', label: 'Revision Centre', icon: <Layers className="h-4 w-4" />, badge: state.flashcards.length },
-    { id: 'graph', label: 'Knowledge Graph', icon: <GitBranch className="h-4 w-4" /> },
     { id: 'doubts', label: 'Doubt Exchange', icon: <MessageSquare className="h-4 w-4" /> },
     { id: 'announcements', label: 'Announcements', icon: <Bell className="h-4 w-4" />, badge: unreadNotifCount },
   ];
@@ -153,94 +123,37 @@ export const StudentPortal: React.FC = () => {
     tab === 'exam-planner';
 
   const handleAssignmentSubmit = async (assignmentId: string) => {
-    if (!submissionText.trim()) {
-      showToast('Enter your solution summary or notes before submitting.');
+    if (!submissionText.trim() && !submissionFile) {
+      showToast('Enter submission notes or attach a PDF / image before submitting.');
       return;
     }
-    const res = await fetch(`/api/assignments/${assignmentId}/submit`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        studentId: currentUser.id,
-        submissionText,
-        fileName: submissionFile || undefined,
-      }),
-    });
-    const data = await res.json();
-    if (!res.ok) {
-      showToast(data.error || 'Submission failed.');
-      return;
-    }
-    await refreshState();
-    setSubmittingAssignmentId(null);
-    setSubmissionText('');
-    setSubmissionFile('');
-    showToast('Assignment submitted successfully.');
-  };
-
-  const handleToggleStudySession = async (sessionId: string) => {
-    await fetch('/api/study-sessions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ toggleId: sessionId }),
-    });
-    await refreshState();
-  };
-
-  const handleRebalanceStudyPlan = async () => {
-    const weakTopics = state.knowledgeNodes
-      .filter((n) => n.mastery !== 'mastered')
-      .map((n) => ({
-        subjectCode: n.subjectCode,
-        topic: n.label,
-        documentId: n.documentId,
-        pdfPage: n.pdfPage,
-      }));
-    const sessions = generateBalancedStudyBlocks(state.assignments, weakTopics, dailyHours);
-    await fetch('/api/study-sessions', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ sessions }),
-    });
-    await refreshState();
-    showToast(`Generated balanced ${dailyHours}h/day study plan from deadlines and weak topics.`);
-  };
-
-  const handleFlashcardRate = async (quality: number) => {
-    if (!activeCard) return;
-    const res = await fetch(`/api/flashcards/${activeCard.id}/review`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ quality }),
-    });
-    if (res.ok) {
-      const { flashcard } = await res.json();
-      await refreshState();
-      setCardFlipped(false);
-      setCardIndex((i) => (i + 1) % state.flashcards.length);
-      showToast(`Scheduled next recall for ${flashcard.nextReviewDate} (${flashcard.intervalDays}d interval).`);
-    }
-  };
-
-  const handleGenerateQuiz = async () => {
-    setQuizLoading(true);
-    setQuizNotice('');
-    setSelectedAnswers({});
+    setSubmissionUploading(true);
     try {
-      const res = await fetch('/api/ai/quiz', {
+      const formData = new FormData();
+      formData.append('studentId', currentUser.id);
+      formData.append('submissionText', submissionText.trim());
+      if (submissionFile) {
+        formData.append('file', submissionFile);
+      }
+
+      const res = await fetch(`/api/assignments/${assignmentId}/submit`, {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ documentId: quizDocId }),
+        body: formData,
       });
       const data = await res.json();
       if (!res.ok) {
-        showToast(data.error || 'Could not generate quiz.');
+        showToast(data.error || 'Submission failed.');
         return;
       }
-      setQuizQuestions(data.questions || []);
-      if (data.notice) setQuizNotice(data.notice);
+      await refreshState();
+      setSubmittingAssignmentId(null);
+      setSubmissionText('');
+      setSubmissionFile(null);
+      showToast('Assignment submitted successfully.');
+    } catch {
+      showToast('Network error while uploading submission.');
     } finally {
-      setQuizLoading(false);
+      setSubmissionUploading(false);
     }
   };
 
@@ -254,7 +167,6 @@ export const StudentPortal: React.FC = () => {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        authorName: currentUser.fullName,
         subjectCode: doubtSubject,
         title: doubtTitle,
         body: doubtBody,
@@ -264,18 +176,19 @@ export const StudentPortal: React.FC = () => {
       await refreshState();
       setDoubtTitle('');
       setDoubtBody('');
-      showToast('Posted doubt with AI-suggested textbook reference.');
+      showToast('Posted anonymously with AI-suggested textbook reference.');
     }
   };
 
   const handleReplyDoubt = async (doubtId: string) => {
     const body = (replyDrafts[doubtId] || '').trim();
     if (!body) return;
+    const isFaculty = currentUser.role === 'teacher' || currentUser.role === 'admin';
     const res = await fetch(`/api/doubts/${doubtId}/reply`, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
-        authorName: currentUser.fullName,
+        authorName: isFaculty ? currentUser.fullName : 'Anonymous Student',
         authorRole: currentUser.role,
         body,
       }),
@@ -322,8 +235,6 @@ export const StudentPortal: React.FC = () => {
               <span>{state.subjects.length} Enrolled Subjects</span>
               <span aria-hidden="true">·</span>
               <span>{state.assignments.length} Active Assignments</span>
-              <span aria-hidden="true">·</span>
-              <span>{state.flashcards.length} Flashcards Due</span>
             </div>
           </div>
 
@@ -386,33 +297,6 @@ export const StudentPortal: React.FC = () => {
                       </div>
                     );
                   })}
-
-                  {state.studySessions.slice(0, 1).map((sess) => (
-                    <div key={sess.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-                      <div className="min-w-0">
-                        <div className="flex items-center gap-2 text-xs text-[#57534E] dark:text-[#A1A1AA]">
-                          <span className="font-mono font-semibold text-[#B45309] dark:text-[#F59E0B]">
-                            Study Focus
-                          </span>
-                          <span aria-hidden="true">·</span>
-                          <span>{sess.subjectCode}</span>
-                          <span aria-hidden="true">·</span>
-                          <span className="tabular-nums">{sess.durationMinutes} min</span>
-                        </div>
-                        <p className="mt-1 text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5]">
-                          {sess.topic}
-                        </p>
-                      </div>
-                      <button
-                        type="button"
-                        onClick={() => navigate(`/reader/${sess.documentId || 'doc-dbms-internals'}?page=${sess.pdfPage || 67}`)}
-                        className="inline-flex items-center gap-1 text-xs font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline whitespace-nowrap shrink-0"
-                      >
-                        Open textbook
-                        <ArrowRight className="h-3.5 w-3.5" />
-                      </button>
-                    </div>
-                  ))}
                 </div>
               </section>
 
@@ -735,13 +619,33 @@ export const StudentPortal: React.FC = () => {
                   </div>
 
                   {mySub && (
-                    <div className="mt-4 rounded-lg bg-[#F7F6F2] dark:bg-[#0D0E10] p-3.5 text-xs">
-                      <p className="font-semibold text-[#18181B] dark:text-[#F4F4F5]">
-                        Your Submission · {mySub.fileName}
-                      </p>
-                      <p className="mt-1 text-[#57534E] dark:text-[#A1A1AA]">{mySub.submissionText}</p>
+                    <div className="mt-4 rounded-lg bg-[#F7F6F2] dark:bg-[#0D0E10] p-3.5 text-xs space-y-2">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="font-semibold text-[#18181B] dark:text-[#F4F4F5]">
+                          Your Submission · {mySub.fileName}
+                        </p>
+                        {mySub.attachmentUrl && (
+                          <a
+                            href={mySub.attachmentUrl}
+                            target="_blank"
+                            rel="noopener noreferrer"
+                            className="inline-flex items-center gap-1 font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline"
+                          >
+                            View {mySub.attachmentMimeType === 'application/pdf' ? 'PDF' : 'Image'}
+                            <ExternalLink className="h-3 w-3" />
+                          </a>
+                        )}
+                      </div>
+                      {mySub.attachmentUrl && mySub.attachmentMimeType?.startsWith('image/') && (
+                        <img
+                          src={mySub.attachmentUrl}
+                          alt={mySub.fileName || 'Submitted attachment'}
+                          className="max-h-48 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] object-contain"
+                        />
+                      )}
+                      <p className="text-[#57534E] dark:text-[#A1A1AA]">{mySub.submissionText}</p>
                       {mySub.feedback && (
-                        <p className="mt-2 border-t border-[#E5E2DC] dark:border-[#26292E] pt-2 text-[#1B5E4B] dark:text-[#34A07D]">
+                        <p className="border-t border-[#E5E2DC] dark:border-[#26292E] pt-2 text-[#1B5E4B] dark:text-[#34A07D]">
                           Faculty Feedback: {mySub.feedback}
                         </p>
                       )}
@@ -752,16 +656,43 @@ export const StudentPortal: React.FC = () => {
                     <div className="mt-4 space-y-3 border-t border-[#E5E2DC] dark:border-[#26292E] pt-4">
                       <div>
                         <label className="block text-xs font-medium" htmlFor={`sub-file-${asgn.id}`}>
-                          Attachment filename (optional)
+                          Attach PDF or Image (optional · PDF, PNG, JPG, WEBP up to 20 MB)
                         </label>
-                        <input
-                          id={`sub-file-${asgn.id}`}
-                          type="text"
-                          value={submissionFile}
-                          onChange={(e) => setSubmissionFile(e.target.value)}
-                          placeholder="e.g., 24CSE041_BPlusTree_Report.pdf"
-                          className="mt-1 w-full rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-2 text-xs"
-                        />
+                        <div className="mt-1.5 flex flex-wrap items-center gap-2">
+                          <label
+                            htmlFor={`sub-file-${asgn.id}`}
+                            className="inline-flex cursor-pointer items-center gap-1.5 rounded-lg border border-dashed border-[#1B5E4B]/50 dark:border-[#34A07D]/50 bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-2 text-xs font-medium hover:bg-[#EFECE5] dark:hover:bg-[#1D2025]"
+                          >
+                            <Paperclip className="h-3.5 w-3.5 text-[#1B5E4B] dark:text-[#34A07D]" />
+                            <span>{submissionFile ? 'Change File' : 'Choose PDF or Image'}</span>
+                          </label>
+                          <input
+                            id={`sub-file-${asgn.id}`}
+                            type="file"
+                            accept=".pdf,application/pdf,image/png,image/jpeg,image/webp"
+                            onChange={(e) => setSubmissionFile(e.target.files?.[0] || null)}
+                            className="sr-only"
+                          />
+                          {submissionFile && (
+                            <div className="inline-flex items-center gap-2 rounded-lg bg-[#E8F2EE] dark:bg-[#1B5E4B]/25 px-2.5 py-1.5 text-xs text-[#1B5E4B] dark:text-[#34A07D]">
+                              <FileText className="h-3.5 w-3.5" />
+                              <span className="max-w-[220px] truncate font-medium">
+                                {submissionFile.name}
+                              </span>
+                              <span className="font-mono text-[11px] opacity-80">
+                                ({(submissionFile.size / 1024).toFixed(0)} KB)
+                              </span>
+                              <button
+                                type="button"
+                                onClick={() => setSubmissionFile(null)}
+                                aria-label="Remove selected file"
+                                className="hover:opacity-75"
+                              >
+                                <X className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          )}
+                        </div>
                       </div>
                       <div>
                         <label className="block text-xs font-medium" htmlFor={`sub-text-${asgn.id}`}>
@@ -778,10 +709,11 @@ export const StudentPortal: React.FC = () => {
                       </div>
                       <button
                         type="button"
+                        disabled={submissionUploading}
                         onClick={() => handleAssignmentSubmit(asgn.id)}
-                        className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2 text-xs font-semibold text-white dark:text-[#0D0E10]"
+                        className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2 text-xs font-semibold text-white dark:text-[#0D0E10] disabled:opacity-60"
                       >
-                        Confirm Submission
+                        {submissionUploading ? 'Uploading...' : 'Confirm Submission'}
                       </button>
                     </div>
                   )}
@@ -792,373 +724,13 @@ export const StudentPortal: React.FC = () => {
         </div>
       )}
 
-      {/* SMART STUDY PLANNER */}
-      {activeTab === 'planner' && (
-        <div className="space-y-6">
-          <div className="flex flex-col gap-4 sm:flex-row sm:items-end sm:justify-between border-b border-[#E5E2DC] dark:border-[#26292E] pb-5">
-            <div>
-              <h1 className="font-editorial text-3xl font-medium">Smart Study Planner</h1>
-              <p className="mt-1 text-sm text-[#57534E] dark:text-[#A1A1AA]">
-                Balances upcoming deadlines and weak concepts from your Knowledge Graph.
-              </p>
-            </div>
-            <div className="flex items-center gap-3">
-              <label htmlFor="daily-hours" className="text-xs text-[#57534E] dark:text-[#A1A1AA] whitespace-nowrap">
-                Daily budget: <span className="font-mono font-semibold text-[#18181B] dark:text-[#F4F4F5]">{dailyHours}h</span>
-              </label>
-              <input
-                id="daily-hours"
-                type="range"
-                min={1}
-                max={6}
-                step={0.5}
-                value={dailyHours}
-                onChange={(e) => setDailyHours(Number(e.target.value))}
-                className="w-24 accent-[#1B5E4B]"
-              />
-              <button
-                type="button"
-                onClick={handleRebalanceStudyPlan}
-                className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-3.5 py-2 text-xs font-semibold text-white dark:text-[#0D0E10] whitespace-nowrap"
-              >
-                Rebalance Plan
-              </button>
-            </div>
-          </div>
-
-          <div className="divide-y divide-[#E5E2DC] dark:divide-[#26292E] rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A]">
-            {state.studySessions.map((sess) => (
-              <div key={sess.id} className="flex flex-col gap-3 p-4 sm:flex-row sm:items-center sm:justify-between">
-                <div className="flex items-start gap-3">
-                  <input
-                    type="checkbox"
-                    checked={sess.completed}
-                    onChange={() => handleToggleStudySession(sess.id)}
-                    aria-label={`Mark "${sess.topic}" completed`}
-                    className="mt-1 h-4 w-4 accent-[#1B5E4B]"
-                  />
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-[#57534E] dark:text-[#A1A1AA]">
-                      <span className="font-mono font-semibold text-[#18181B] dark:text-[#F4F4F5]">
-                        {sess.dayLabel} · {sess.dateIso}
-                      </span>
-                      <span aria-hidden="true">·</span>
-                      <span className="font-mono text-[#1B5E4B] dark:text-[#34A07D]">{sess.subjectCode}</span>
-                      <span aria-hidden="true">·</span>
-                      <span className="tabular-nums">{sess.durationMinutes} min</span>
-                    </div>
-                    <p
-                      className={`mt-1 text-sm font-medium ${
-                        sess.completed ? 'line-through text-[#57534E]' : 'text-[#18181B] dark:text-[#F4F4F5]'
-                      }`}
-                    >
-                      {sess.topic}
-                    </p>
-                  </div>
-                </div>
-                {sess.documentId && (
-                  <button
-                    type="button"
-                    onClick={() => navigate(`/reader/${sess.documentId}?page=${sess.pdfPage || 67}`)}
-                    className="text-xs font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline whitespace-nowrap"
-                  >
-                    Open page →
-                  </button>
-                )}
-              </div>
-            ))}
-          </div>
-        </div>
-      )}
-
-      {/* REVISION CENTRE: SM-2 FLASHCARDS + GROUNDED EXAM QUIZ */}
-      {activeTab === 'revision' && (
-        <div className="space-y-10">
-          <div className="border-b border-[#E5E2DC] dark:border-[#26292E] pb-5">
-            <h1 className="font-editorial text-3xl font-medium">Revision Centre</h1>
-            <p className="mt-1 text-sm text-[#57534E] dark:text-[#A1A1AA]">
-              SM-2 spaced-repetition flashcards and source-grounded exam question practice.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-8 lg:grid-cols-12">
-            {/* Spaced Repetition Deck */}
-            <section className="lg:col-span-6 space-y-4">
-              <div className="flex items-center justify-between">
-                <h2 className="font-editorial text-xl font-medium">Spaced Repetition Recall</h2>
-                <span className="font-mono text-xs text-[#57534E] tabular-nums">
-                  Card {(cardIndex % state.flashcards.length) + 1} / {state.flashcards.length}
-                </span>
-              </div>
-
-              {activeCard && (
-                <div className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-6">
-                  <div className="flex items-center justify-between text-xs text-[#57534E] dark:text-[#A1A1AA]">
-                    <span className="font-mono font-semibold text-[#1B5E4B] dark:text-[#34A07D]">
-                      {activeCard.subjectCode}
-                      {activeCard.pdfPage ? ` · PDF p.${activeCard.pdfPage}` : ''}
-                    </span>
-                    <span className="font-mono tabular-nums">
-                      Interval: {activeCard.intervalDays}d · Ease {activeCard.easeFactor}
-                    </span>
-                  </div>
-
-                  <p className="mt-5 font-editorial text-xl leading-snug text-[#18181B] dark:text-[#F4F4F5]">
-                    {activeCard.front}
-                  </p>
-
-                  {cardFlipped ? (
-                    <div className="mt-5 border-t border-[#E5E2DC] dark:border-[#26292E] pt-4">
-                      <p className="text-sm leading-relaxed text-[#27272A] dark:text-[#D4D4D8]">
-                        {activeCard.back}
-                      </p>
-                      <p className="mt-4 text-xs text-[#57534E]">How cleanly did you recall this?</p>
-                      <div className="mt-2 grid grid-cols-4 gap-2">
-                        {[
-                          { q: 1, label: 'Again' },
-                          { q: 3, label: 'Hard' },
-                          { q: 4, label: 'Good' },
-                          { q: 5, label: 'Easy' },
-                        ].map((opt) => (
-                          <button
-                            key={opt.q}
-                            type="button"
-                            onClick={() => handleFlashcardRate(opt.q)}
-                            className="rounded-lg border border-[#E5E2DC] dark:border-[#26292E] py-2 text-xs font-semibold hover:border-[#1B5E4B] dark:hover:border-[#34A07D] transition-colors"
-                          >
-                            {opt.label}
-                          </button>
-                        ))}
-                      </div>
-                    </div>
-                  ) : (
-                    <button
-                      type="button"
-                      onClick={() => setCardFlipped(true)}
-                      className="mt-6 inline-flex items-center gap-2 rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2 text-xs font-semibold text-white dark:text-[#0D0E10]"
-                    >
-                      <RotateCcw className="h-3.5 w-3.5" />
-                      Reveal Answer
-                    </button>
-                  )}
-                </div>
-              )}
-            </section>
-
-            {/* AI Exam Prep Coach */}
-            <section className="lg:col-span-6 space-y-4">
-              <div className="flex flex-wrap items-center justify-between gap-2">
-                <h2 className="font-editorial text-xl font-medium">Exam Preparation Coach</h2>
-                <div className="flex items-center gap-2">
-                  <select
-                    aria-label="Choose textbook for quiz"
-                    value={quizDocId}
-                    onChange={(e) => setQuizDocId(e.target.value)}
-                    className="max-w-[180px] truncate rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] px-2.5 py-1.5 text-xs"
-                  >
-                    {authorizedDocs.map((d) => (
-                      <option key={d.id} value={d.id}>
-                        {d.subjectCode} · {d.title}
-                      </option>
-                    ))}
-                  </select>
-                  <button
-                    type="button"
-                    disabled={quizLoading}
-                    onClick={handleGenerateQuiz}
-                    className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-3.5 py-1.5 text-xs font-semibold text-white dark:text-[#0D0E10] whitespace-nowrap disabled:opacity-60"
-                  >
-                    {quizLoading ? 'Generating...' : 'Generate Quiz'}
-                  </button>
-                </div>
-              </div>
-
-              {quizNotice && (
-                <p className="text-xs text-[#57534E] dark:text-[#A1A1AA]">{quizNotice}</p>
-              )}
-
-              {quizQuestions.length === 0 ? (
-                <div className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-6 text-sm text-[#57534E] dark:text-[#A1A1AA]">
-                  Select any indexed textbook and click “Generate Quiz” to practice source-grounded
-                  exam questions with page citations.
-                </div>
-              ) : (
-                <div className="space-y-4">
-                  {quizQuestions.map((q, idx) => {
-                    const picked = selectedAnswers[q.id];
-                    const answered = picked !== undefined;
-                    return (
-                      <div
-                        key={q.id}
-                        className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-4"
-                      >
-                        <p className="font-mono text-[11px] text-[#1B5E4B] dark:text-[#34A07D]">
-                          Question {idx + 1} · {q.citation}
-                        </p>
-                        <p className="mt-1.5 text-sm font-semibold">{q.prompt}</p>
-                        <div className="mt-3 space-y-1.5">
-                          {q.options.map((opt, optIdx) => {
-                            const isSelected = picked === optIdx;
-                            const isCorrect = optIdx === q.correctIndex;
-                            let cls =
-                              'border-[#E5E2DC] dark:border-[#26292E] hover:bg-[#F7F6F2] dark:hover:bg-[#0D0E10]';
-                            if (answered && isCorrect) {
-                              cls = 'border-[#1B5E4B] bg-[#E8F2EE] dark:bg-[#1B5E4B]/25';
-                            } else if (answered && isSelected && !isCorrect) {
-                              cls = 'border-[#B91C1C] bg-[#B91C1C]/10';
-                            }
-                            return (
-                              <button
-                                key={optIdx}
-                                type="button"
-                                onClick={() => setSelectedAnswers((prev) => ({ ...prev, [q.id]: optIdx }))}
-                                className={`w-full rounded-lg border px-3 py-2 text-left text-xs transition-colors ${cls}`}
-                              >
-                                {opt}
-                              </button>
-                            );
-                          })}
-                        </div>
-                        {answered && (
-                          <p className="mt-3 text-xs text-[#57534E] dark:text-[#A1A1AA]">
-                            {picked === q.correctIndex ? 'Correct. ' : 'Review source: '}
-                            {q.explanation}
-                          </p>
-                        )}
-                      </div>
-                    );
-                  })}
-                </div>
-              )}
-            </section>
-          </div>
-        </div>
-      )}
-
-      {/* KNOWLEDGE GRAPH */}
-      {activeTab === 'graph' && (
-        <div className="space-y-6">
-          <div className="border-b border-[#E5E2DC] dark:border-[#26292E] pb-5">
-            <h1 className="font-editorial text-3xl font-medium">Interactive Knowledge Graph</h1>
-            <p className="mt-1 text-sm text-[#57534E] dark:text-[#A1A1AA]">
-              Explore prerequisites and chapter links generated from indexed textbooks. Click any node to open its source page.
-            </p>
-          </div>
-
-          <div className="grid grid-cols-1 gap-6 lg:grid-cols-12">
-            <div className="lg:col-span-8 overflow-x-auto rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-4">
-              <svg viewBox="0 0 880 300" className="w-full min-w-[600px] h-72" role="img" aria-label="Concept prerequisite graph">
-                {state.knowledgeEdges.map((edge, idx) => {
-                  const src = state.knowledgeNodes.find((n) => n.id === edge.from);
-                  const dst = state.knowledgeNodes.find((n) => n.id === edge.to);
-                  if (!src || !dst) return null;
-                  return (
-                    <line
-                      key={idx}
-                      x1={src.x}
-                      y1={src.y}
-                      x2={dst.x}
-                      y2={dst.y}
-                      stroke="currentColor"
-                      className="text-[#D6D3CD] dark:text-[#32363D]"
-                      strokeWidth="1.5"
-                      strokeDasharray={edge.relation === 'applies_to' ? '5 4' : undefined}
-                    />
-                  );
-                })}
-                {state.knowledgeNodes.map((node) => {
-                  const active = selectedNode?.id === node.id;
-                  const fill =
-                    node.mastery === 'mastered'
-                      ? '#1B5E4B'
-                      : node.mastery === 'in_progress'
-                        ? '#B45309'
-                        : '#71717A';
-                  return (
-                    <g
-                      key={node.id}
-                      onClick={() => setSelectedNode(node)}
-                      className="cursor-pointer"
-                    >
-                      <rect
-                        x={node.x - 76}
-                        y={node.y - 24}
-                        width={152}
-                        height={48}
-                        rx={8}
-                        className={
-                          active
-                            ? 'fill-[#E8F2EE] dark:fill-[#1B5E4B]/35 stroke-[#1B5E4B] dark:stroke-[#34A07D]'
-                            : 'fill-[#F7F6F2] dark:fill-[#0D0E10] stroke-[#E5E2DC] dark:stroke-[#26292E]'
-                        }
-                        strokeWidth={active ? 2 : 1.2}
-                      />
-                      <circle cx={node.x - 62} cy={node.y} r={4} fill={fill} />
-                      <text
-                        x={node.x - 50}
-                        y={node.y - 3}
-                        fontSize="11"
-                        fontWeight="600"
-                        className="fill-[#18181B] dark:fill-[#F4F4F5]"
-                      >
-                        {node.label.slice(0, 19)}
-                      </text>
-                      <text
-                        x={node.x - 50}
-                        y={node.y + 12}
-                        fontSize="9.5"
-                        className="fill-[#57534E] dark:fill-[#A1A1AA] font-mono"
-                      >
-                        {node.subjectCode} · PDF p.{node.pdfPage}
-                      </text>
-                    </g>
-                  );
-                })}
-              </svg>
-              <div className="mt-2 flex flex-wrap items-center gap-5 text-xs text-[#57534E] dark:text-[#A1A1AA]">
-                <span>Mastered (Forest)</span>
-                <span aria-hidden="true">·</span>
-                <span>In Progress (Ochre)</span>
-                <span aria-hidden="true">·</span>
-                <span>Needs Review (Slate)</span>
-              </div>
-            </div>
-
-            {selectedNode && (
-              <aside className="lg:col-span-4 rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-5 flex flex-col justify-between">
-                <div>
-                  <p className="font-mono text-xs text-[#1B5E4B] dark:text-[#34A07D] tabular-nums">
-                    {selectedNode.subjectCode} · {selectedNode.chapter} · PDF p.{selectedNode.pdfPage}
-                  </p>
-                  <h2 className="mt-2 font-editorial text-2xl font-medium">{selectedNode.label}</h2>
-                  <p className="mt-2 text-sm leading-relaxed text-[#57534E] dark:text-[#A1A1AA]">
-                    {selectedNode.summary}
-                  </p>
-                  <p className="mt-4 text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
-                    Status: <span className="capitalize">{selectedNode.mastery.replace('_', ' ')}</span>
-                  </p>
-                </div>
-                <button
-                  type="button"
-                  onClick={() => navigate(`/reader/${selectedNode.documentId}?page=${selectedNode.pdfPage}`)}
-                  className="mt-6 inline-flex w-full items-center justify-center gap-2 rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2.5 text-xs font-semibold text-white dark:text-[#0D0E10]"
-                >
-                  Open Source Page in AI Reader
-                  <ArrowRight className="h-3.5 w-3.5" />
-                </button>
-              </aside>
-            )}
-          </div>
-        </div>
-      )}
-
-      {/* CAMPUS DOUBT EXCHANGE */}
+      {/* CAMPUS DOUBT EXCHANGE (ANONYMOUS) */}
       {activeTab === 'doubts' && (
         <div className="space-y-8">
           <div className="border-b border-[#E5E2DC] dark:border-[#26292E] pb-5">
             <h1 className="font-editorial text-3xl font-medium">Campus Doubt Exchange</h1>
             <p className="mt-1 text-sm text-[#57534E] dark:text-[#A1A1AA]">
-              Post academic questions and receive automatic textbook citations alongside peer and verified faculty answers.
+              Ask academic questions anonymously and receive automatic textbook citations alongside peer and verified faculty answers.
             </p>
           </div>
 
@@ -1166,7 +738,12 @@ export const StudentPortal: React.FC = () => {
             onSubmit={handleCreateDoubt}
             className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-5 space-y-3"
           >
-            <h2 className="text-sm font-semibold">Ask a new academic doubt</h2>
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h2 className="text-sm font-semibold">Ask a new academic doubt</h2>
+              <span className="text-[11px] font-medium text-[#1B5E4B] dark:text-[#34A07D]">
+                Anonymous Posting · Your name is hidden
+              </span>
+            </div>
             <div className="grid grid-cols-1 gap-3 sm:grid-cols-4">
               <select
                 aria-label="Subject for doubt"
@@ -1201,7 +778,7 @@ export const StudentPortal: React.FC = () => {
               type="submit"
               className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2 text-xs font-semibold text-white dark:text-[#0D0E10]"
             >
-              Post Doubt
+              Post Anonymously
             </button>
           </form>
 
@@ -1214,7 +791,7 @@ export const StudentPortal: React.FC = () => {
                 <div className="flex flex-wrap items-center gap-2 text-xs text-[#57534E] dark:text-[#A1A1AA]">
                   <span className="font-mono font-semibold text-[#1B5E4B] dark:text-[#34A07D]">{d.subjectCode}</span>
                   <span aria-hidden="true">·</span>
-                  <span>Asked by {d.authorName}</span>
+                  <span>Asked by Anonymous Student</span>
                   <span aria-hidden="true">·</span>
                   <span>{d.isResolved ? 'Verified Answer' : 'Open Discussion'}</span>
                 </div>
@@ -1246,7 +823,7 @@ export const StudentPortal: React.FC = () => {
                     {d.replies.map((rep) => (
                       <div key={rep.id} className="text-xs">
                         <div className="flex items-center gap-1.5 font-semibold">
-                          <span>{rep.authorName}</span>
+                          <span>{rep.isVerified ? rep.authorName : 'Anonymous Student'}</span>
                           {rep.isVerified && (
                             <span className="inline-flex items-center gap-1 text-[#1B5E4B] dark:text-[#34A07D]">
                               <CheckCircle2 className="h-3.5 w-3.5" />
@@ -1265,7 +842,7 @@ export const StudentPortal: React.FC = () => {
                     type="text"
                     value={replyDrafts[d.id] || ''}
                     onChange={(e) => setReplyDrafts((prev) => ({ ...prev, [d.id]: e.target.value }))}
-                    placeholder="Add a helpful peer explanation..."
+                    placeholder="Add an anonymous peer reply..."
                     aria-label={`Reply to ${d.title}`}
                     className="flex-1 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-1.5 text-xs"
                   />

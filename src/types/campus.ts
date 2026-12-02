@@ -301,6 +301,9 @@ export interface AssignmentSubmission {
   studentName: string;
   submissionText: string;
   fileName?: string;
+  attachmentUrl?: string;
+  attachmentMimeType?: string;
+  attachmentSizeBytes?: number;
   version: number;
   status: 'submitted' | 'late' | 'graded';
   marksAwarded?: number;

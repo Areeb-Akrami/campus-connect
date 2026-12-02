@@ -398,7 +398,7 @@ export const AiTextbookReader: React.FC = () => {
       });
       if (res.ok) {
         await refreshState();
-        showToast('Saved explanation to Revision Notes.');
+        showToast('Saved explanation to Saved Notes.');
       }
     } catch {
       showToast('Could not save explanation.');

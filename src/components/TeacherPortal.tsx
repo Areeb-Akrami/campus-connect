@@ -6,6 +6,7 @@ import {
   BookOpen,
   CheckCircle2,
   ClipboardCheck,
+  ExternalLink,
   FileText,
   FileUp,
   LayoutDashboard,
@@ -1309,6 +1310,34 @@ export const TeacherPortal: React.FC = () => {
                     <p className="rounded-lg bg-[#F7F6F2] dark:bg-[#0D0E10] p-3 text-xs leading-relaxed">
                       {sub.submissionText}
                     </p>
+                    {(sub.fileName || sub.attachmentUrl) && (
+                      <div className="space-y-2 text-xs">
+                        <div className="flex flex-wrap items-center justify-between gap-2 text-[#57534E] dark:text-[#A1A1AA]">
+                          <span className="inline-flex items-center gap-1.5 font-mono">
+                            <FileText className="h-3.5 w-3.5 text-[#1B5E4B] dark:text-[#34A07D]" />
+                            {sub.fileName}
+                          </span>
+                          {sub.attachmentUrl && (
+                            <a
+                              href={sub.attachmentUrl}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              className="inline-flex items-center gap-1 font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline"
+                            >
+                              View {sub.attachmentMimeType === 'application/pdf' ? 'PDF' : 'Image'}
+                              <ExternalLink className="h-3 w-3" />
+                            </a>
+                          )}
+                        </div>
+                        {sub.attachmentUrl && sub.attachmentMimeType?.startsWith('image/') && (
+                          <img
+                            src={sub.attachmentUrl}
+                            alt={sub.fileName || 'Student submission attachment'}
+                            className="max-h-48 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] object-contain"
+                          />
+                        )}
+                      </div>
+                    )}
                     <div className="grid grid-cols-1 gap-2 sm:grid-cols-4">
                       <input
                         type="number"
