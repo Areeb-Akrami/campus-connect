@@ -16,8 +16,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
   const { setCurrentUser, refreshState, showToast, switchRolePreview } = useCampus();
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
   const [fullName, setFullName] = useState('');
-  const [email, setEmail] = useState('priya.nair@campus.edu');
-  const [password, setPassword] = useState('campus2026');
+  const [invitation,setInvitation]=useState('');
+  const [email, setEmail] = useState(import.meta.env.PROD?'':'priya.nair@campus.edu');
+  const [password, setPassword] = useState(import.meta.env.PROD?'':'campus2026');
   const [requestedRole, setRequestedRole] = useState<'student' | 'teacher'>('student');
   const [fieldErrors, setFieldErrors] = useState<Record<string, string>>({});
   const [serverError, setServerError] = useState('');
@@ -47,13 +48,17 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
         const res = await fetch('/api/auth/register', {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ fullName, email, password, requestedRole }),
+          body: JSON.stringify({ fullName, email, password, requestedRole, invitation }),
         });
         const data = await res.json();
         if (!res.ok) {
           setServerError(data.error || 'Registration failed.');
           if (data.fieldErrors) setFieldErrors(data.fieldErrors);
           return;
+        }
+        if(import.meta.env.PROD && data.user.status!=='active'){
+          showToast(data.notice || 'Waiting for administrator approval.');
+          onClose();return;
         }
         await refreshState();
         setCurrentUser(data.user);
@@ -83,6 +88,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
         setServerError(data.error || 'Sign in failed.');
         return;
       }
+      await refreshState();
       setCurrentUser(data.user);
       showToast(`Signed in as ${data.user.fullName} (${data.user.role}).`);
       onClose();
@@ -203,6 +209,9 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           </div>
 
           <div>
+            {import.meta.env.PROD && mode==='register' && <label className="block mb-3 text-xs">Campus invitation code
+              <input required type="password" autoComplete="off" className="block w-full rounded border bg-transparent p-2" value={invitation} onChange={e=>setInvitation(e.target.value)}/>
+            </label>}
             <label htmlFor="auth-password" className="block text-xs font-medium text-[#18181B] dark:text-[#F4F4F5]">
               Password
             </label>
@@ -211,7 +220,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
               type="password"
               value={password}
               onChange={(e) => setPassword(e.target.value)}
-              placeholder="Minimum 8 characters"
+              placeholder={mode==='login'?'Password':'Minimum 10 characters'}
               className="mt-1.5 w-full rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-2 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:border-[#1B5E4B] focus:outline-none"
             />
             {fieldErrors.password && (
@@ -254,7 +263,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
           </button>
         </form>
 
-        <div className="mt-5 border-t border-[#E5E2DC] dark:border-[#26292E] pt-4">
+        {!import.meta.env.PROD && <div className="mt-5 border-t border-[#E5E2DC] dark:border-[#26292E] pt-4">
           <p className="text-xs font-medium text-[#57534E] dark:text-[#A1A1AA]">
             Or enter a verified role preview directly
           </p>
@@ -281,7 +290,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
               Admin
             </button>
           </div>
-        </div>
+        </div>}
       </div>
     </div>
   );

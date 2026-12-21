@@ -57,6 +57,7 @@ export const LandingPage: React.FC = () => {
   const [heroImgFailed, setHeroImgFailed] = useState(false);
 
   const openPortal = (role: 'student' | 'teacher' | 'admin') => {
+    if(import.meta.env.PROD){setAuthMode('login');setAuthOpen(true);return;}
     switchRolePreview(role);
     navigate(`/${role}`);
   };

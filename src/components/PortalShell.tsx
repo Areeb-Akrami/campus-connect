@@ -52,7 +52,8 @@ export const PortalShell: React.FC<PortalShellProps> = ({
 
   useEffect(() => {
     if (currentUser.role !== role) {
-      switchRolePreview(role);
+      if(import.meta.env.PROD)navigate('/'+currentUser.role,{replace:true});
+      else switchRolePreview(role);
     }
   }, [role, currentUser.role, switchRolePreview]);
 

@@ -275,6 +275,7 @@ export interface ChatMessage {
 }
 
 export interface SavedExplanation {
+  ownerId?:string;
   id: string;
   documentId: string;
   documentTitle: string;

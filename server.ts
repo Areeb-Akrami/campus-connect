@@ -1,4 +1,6 @@
 import 'dotenv/config';
+import { CampusAccounts, protectAccounts, visibleState } from './src/lib/campusAccounts.ts';
+import { randomUUID } from 'node:crypto';
 import express from 'express';
 import { registerKokoro } from './src/lib/kokoroServer.ts';
 import { registerGnani } from './src/lib/gnani.ts';
@@ -328,10 +330,13 @@ function removeDocumentArtifacts(docId: string): void {
   removeDocumentFiguresDir(docId);
 }
 
+const hosted=process.env.NODE_ENV==='production';
+if(hosted) fs.mkdirSync(DATA_DIR,{recursive:true});
+const accounts=hosted ? new CampusAccounts(path.join(DATA_DIR,'campus.sqlite')) : undefined;
 function loadState(): CampusStateSnapshot {
   try {
-    if (fs.existsSync(DATA_FILE)) {
-      const raw = fs.readFileSync(DATA_FILE, 'utf-8');
+    const raw=accounts?.read() ?? (fs.existsSync(DATA_FILE)?fs.readFileSync(DATA_FILE,'utf-8'):undefined);
+    if (raw) {
       const parsed = JSON.parse(raw) as CampusStateSnapshot;
       if (parsed && Array.isArray(parsed.documents) && Array.isArray(parsed.users)) {
         // Purge any legacy unverified TOC/cover/logo/whole-page figures on load
@@ -361,6 +366,7 @@ function loadState(): CampusStateSnapshot {
       }
     }
   } catch (err) {
+    if(hosted) throw err;
     console.warn('Resetting local store from seed data:', err);
   }
   return createInitialCampusState();
@@ -369,6 +375,7 @@ function loadState(): CampusStateSnapshot {
 let state: CampusStateSnapshot = loadState();
 
 function persistState(): void {
+  if(accounts) return accounts.save(state);
   try {
     fs.mkdirSync(DATA_DIR, { recursive: true });
     fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
@@ -621,12 +628,16 @@ function ensureDocumentStudyPackGenerated(
   return job;
 }
 
-async function startServer() {
+export async function startServer() {
   const app = express();
-  privateDeployment(app);
+  privateDeployment(app,process.env,!!accounts);
   const SAFE_ID_RE = /^(?!\.{1,2}$)[a-zA-Z0-9._-]+$/;
   app.use('/api/ai/ask', express.json({limit:'61mb'}));
   app.use(express.json({ limit: '10mb' }));
+  if(accounts) {
+    await protectAccounts(app,accounts,state);
+    persistState();
+  }
   registerKokoro(app);
   registerGnani(app);
   registerAvatar(app);
@@ -666,7 +677,7 @@ async function startServer() {
     if(!validCode(code)||!questionQuery||questionQuery.length>2000||(!typedAnswer&&!res.locals.file)||
       (requestedMarks!==undefined && (!Number.isInteger(requestedMarks)||requestedMarks<1||requestedMarks>100)))
       return res.status(400).json({error:'Provide a subject, question, answer and valid marks (1–100).'});
-    const user=state.users.find(u=>u.id===req.body.userId);
+    const user=res.locals.user || state.users.find(u=>u.id===req.body.userId);
     const docs=user ? state.documents.filter(d=>canAccessDocument(user,d)) : [];
     try {
       const result=await evaluateAnswer(code,{questionQuery,typedAnswer:typedAnswer.slice(0,24000),requestedMarks,
@@ -716,7 +727,8 @@ async function startServer() {
       doc.hasPdfFile = fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`));
     }
     res.json({
-      state,
+      state: accounts ? visibleState(state,res.locals.user) : state,
+      currentUserId:res.locals.user?.id,
       integrations: {
         geminiConfigured: Boolean(getGeminiClient()),
         groqConfigured: Boolean(groqCfg.apiKey),
@@ -771,7 +783,9 @@ async function startServer() {
   });
 
   // --- Auth (Public signup strictly student or pending teacher; never admin) ---
-  app.post('/api/auth/register', (req, res) => {
+  app.post('/api/auth/register', async (req, res) => {
+    if(accounts && (!res.locals.startSession || req.body?.invitation!==process.env.CAMPUS_ACCESS_PASSWORD))
+      return res.status(403).json({error:'Enter the campus invitation code.'});
     const { fullName = '', email = '', password = '', requestedRole = 'student', departmentId = 'dept-cse' } = req.body || {};
     const validation = validateRegistrationInput({ fullName, email, password });
     if (!validation.valid) {
@@ -783,7 +797,7 @@ async function startServer() {
     }
     const resolved = resolvePublicSignupRole(requestedRole);
     const newUser: UserProfile = {
-      id: `usr-${Date.now()}`,
+      id: 'usr-'+randomUUID(),
       email: email.trim().toLowerCase(),
       fullName: fullName.trim(),
       role: resolved.assignedRole,
@@ -797,6 +811,15 @@ async function startServer() {
       classIds: ['cls-cse-5a'],
       createdAt: new Date().toISOString(),
     };
+    if(accounts){
+      if(typeof password!=='string'||password.length<10||password.length>512)return res.status(400).json({error:'Use a password of 10–512 characters.'});
+      try{await accounts.enroll(newUser.id,password);}catch{return res.status(500).json({error:'Unable to save credentials.'});}
+      if(state.users.some(u=>u.email.toLowerCase()===newUser.email))return res.status(409).json({error:'Account already exists.'});
+      if(newUser.status==='active'){
+        res.locals.session.userId=newUser.id;
+        res.locals.startSession();
+      }
+    }
     state.users.unshift(newUser);
     appendAudit(
       newUser,
@@ -808,6 +831,7 @@ async function startServer() {
   });
 
   app.post('/api/auth/login', (req, res) => {
+    if(accounts)return res.sendStatus(403);
     const { email = '' } = req.body || {};
     const user = state.users.find((u) => u.email.toLowerCase() === String(email).trim().toLowerCase());
     if (!user) {
@@ -864,6 +888,7 @@ async function startServer() {
       };
 
       const doc = state.documents.find(d => d.id === documentId);
+      if(accounts && doc && !canAccessDocument(res.locals.user,doc))return res.sendStatus(403);
       if (!doc) {
         return res.status(404).json({ error: 'Selected textbook not found.' });
       }
@@ -1940,7 +1965,7 @@ async function startServer() {
 
       try {
         const body = req.body || {};
-        const ownerId = String(body.ownerId || '');
+        const ownerId = res.locals.user?.id ?? String(body.ownerId || '');
         const owner = state.users.find((u) => u.id === ownerId);
         if (!owner || owner.status !== 'active') {
           return res.status(403).json({
@@ -2159,7 +2184,8 @@ async function startServer() {
 
   app.post('/api/assignments/:id/submit', (req, res) => {
     const handleSubmission = () => {
-      const { studentId, submissionText = '', fileName = '' } = req.body || {};
+      const { submissionText = '', fileName = '' } = req.body || {};
+      const studentId=res.locals.user?.id ?? req.body?.studentId;
       const student = state.users.find((u) => u.id === studentId);
       const assignment = state.assignments.find((a) => a.id === req.params.id);
       if (!student || !assignment) {
@@ -2402,6 +2428,7 @@ async function startServer() {
   app.post('/api/saved-explanations', (req, res) => {
     const { documentId, documentTitle, pdfPage, printedLabel, title, content, citations = [] } = req.body || {};
     const saved = {
+      ownerId:res.locals.user?.id,
       id: `saved-${Date.now()}`,
       documentId,
       documentTitle,
@@ -2423,9 +2450,8 @@ async function startServer() {
       return res.status(400).json({ error: 'Enter a doubt title and detailed question.' });
     }
     // Automatically run page-aware retrieval to suggest a textbook reference!
-    const subjectDoc = state.documents.find((d) => d.subjectCode === subjectCode) || state.documents[0];
-    const retrieval = retrieveEvidence(`${title} ${body}`, subjectDoc);
-    const topCitation = retrieval.citations[0];
+    const subjectDoc = state.documents.find((d) => d.subjectCode === subjectCode && (!accounts || d.sharedClassIds.length && canAccessDocument(res.locals.user,d)));
+    const topCitation = subjectDoc ? retrieveEvidence(`${title} ${body}`, subjectDoc).citations[0] : undefined;
 
     const post = {
       id: `doubt-${Date.now()}`,
@@ -2937,7 +2963,7 @@ async function startServer() {
 
       try {
         const body = req.body || {};
-        const actorId = String(body.studentId || body.actorId || '');
+        const actorId = res.locals.user?.id ?? String(body.studentId || body.actorId || '');
         const actor = state.users.find((u) => u.id === actorId);
         if (!actor || actor.status !== 'active') {
           return res.status(403).json({
@@ -3168,7 +3194,7 @@ async function startServer() {
         viewerRole: viewer?.role,
         preferredTextbookId,
         excludedSourceIds: Array.isArray(body.excludedSourceIds) ? body.excludedSourceIds.filter((id:unknown)=>typeof id==='string') : [],
-        campusDocuments: state.documents,
+        campusDocuments: accounts ? visibleState(state,res.locals.user).documents : state.documents,
         userRolesById: getUserRolesById(),
         geminiClient: getGeminiClient(),
         geminiModel: state.settings.generationModel || 'gemini-4-hydrogen',
@@ -3196,7 +3222,7 @@ async function startServer() {
 
       try {
         const body = req.body || {};
-        const actorId = String(body.actorId || body.ownerId || '');
+        const actorId = res.locals.user?.id ?? String(body.actorId || body.ownerId || '');
         const actor = state.users.find((u) => u.id === actorId);
         if (!actor || actor.status !== 'active' || (actor.role !== 'teacher' && actor.role !== 'admin')) {
           return res.status(403).json({
@@ -3620,7 +3646,7 @@ async function startServer() {
 
       try {
         const body = req.body || {};
-        const actorId = String(body.actorId || body.userId || body.ownerId || '').trim();
+        const actorId = res.locals.user?.id ?? String(body.actorId || body.userId || body.ownerId || '').trim();
         const actor = state.users.find((u) => u.id === actorId);
         if (!actor || actor.status !== 'active') {
           cleanupTemp();
@@ -4061,6 +4087,7 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
+  if(process.env.NODE_TEST_CONTEXT)return app;
   const host = process.env.NODE_ENV==='production' ? '0.0.0.0' : '127.0.0.1';
   app.listen(PORT, host, () => {
     console.log(`CampusConnect server listening on ${host}:${PORT}`);
@@ -4085,4 +4112,4 @@ async function startServer() {
   });
 }
 
-startServer();
+if(!process.env.NODE_TEST_CONTEXT) void startServer();

@@ -1,6 +1,6 @@
 # Campus Connect on your phone
 
-This configuration is for **one trusted owner** using multiple devices. The workspace password protects the whole site. Inside it, the email login and role switcher are demo controls. Anyone you let in can access all roles, files and paid services. Do not use it as a shared student portal. Public enrolment needs separate authenticated accounts, record-level permissions and individual quotas.
+Production uses one email and password sign-in. CAMPUS_ACCESS_PASSWORD is an invitation code for new accounts. Set a different CAMPUS_ADMIN_PASSWORD of at least 20 characters for the first startup. The initial administrator on a fresh database is maya.sen@campus.edu. Credentials and state are stored in /app/.data/campus.sqlite. Keep registration private until shared study data, quotas and remaining resource permissions have been audited. Local demo profiles have no production passwords.
 
 ## Deploy with Docker Compose
 
@@ -9,8 +9,9 @@ This configuration is for **one trusted owner** using multiple devices. The work
 3. On the host, create a private `.env.production` next to compose.yaml. Fill in the exact lower-case HTTPS origin without a trailing slash and use a unique random password of at least 20 characters. Set provider keys only on the host. Never prefix secrets with VITE_. Replace any credentials previously shared in messages.
 
 ```dotenv
-CAMPUS_ORIGIN=https://campus.example.com
+CAMPUS_ORIGIN=https://campusconnect.areebakrami.me
 CAMPUS_ACCESS_PASSWORD=
+CAMPUS_ADMIN_PASSWORD=
 GEMINI_API_KEY=
 GNANI_API_KEY=
 ```
@@ -22,7 +23,7 @@ docker compose --env-file .env.production config --quiet
 docker compose --env-file .env.production up -d --build
 ```
 
-5. Open the HTTPS address on your phone, unlock the workspace, then choose your portal. The session lasts 12 hours or until the server restarts. Use **Lock workspace** on the landing page or in the mobile menu when finished. Close other open tabs on shared devices.
+5. Open the HTTPS address on your phone and sign in. The session lasts 12 hours or until the server restarts. Use **Lock workspace** to sign out. Teacher registration requires administrator approval.
 
 ## Existing books and stored work
 

@@ -12,7 +12,7 @@ const cookieName = '__Host-campus';
 const ttl = 12*60*60*1000;
 
 // This instance belongs to one trusted owner. All demo profiles share its data.
-export function privateDeployment(app:Express, env=process.env) {
+export function privateDeployment(app:Express, env=process.env, accounts=false) {
   if (env.NODE_ENV!=='production') return;
   const origin=env.CAMPUS_ORIGIN?.trim();
   const password=env.CAMPUS_ACCESS_PASSWORD;
@@ -20,7 +20,7 @@ export function privateDeployment(app:Express, env=process.env) {
       !password || password.trim().length<20)
     throw new Error('Set CAMPUS_ORIGIN to the exact HTTPS origin and CAMPUS_ACCESS_PASSWORD to a private password of 20+ characters.');
   const expected=digest(password);
-  const sessions=new Map<string,number>();
+  const sessions=new Map<string,{expiry:number;userId?:string}>();
   const failures:number[]=[];
   app.disable('x-powered-by');
   app.get('/healthz',(_req,res)=>res.type('text').send('ok'));
@@ -31,10 +31,10 @@ export function privateDeployment(app:Express, env=process.env) {
     if (req.headers.host?.toLowerCase()!==new URL(origin).host ||
         (!req.secure && req.get('x-forwarded-proto')!=='https')) return res.sendStatus(403);
     if (req.method!=='GET' && req.method!=='HEAD' && req.get('origin')!==origin) return res.sendStatus(403);
-    for(const [key,expiry] of sessions) if (expiry<=Date.now()) sessions.delete(key);
+    for(const [key,session] of sessions) if (session.expiry<=Date.now()) sessions.delete(key);
     next();
   });
-  app.post('/_access',express.urlencoded({extended:false,limit:'2kb'}),(req,res)=>{
+  if(!accounts)app.post('/_access',express.urlencoded({extended:false,limit:'2kb'}),(req,res)=>{
     while (failures.length && failures[0]<Date.now()-60000) failures.shift();
     if (failures.length>=10) return res.status(429).type('text').send('Try again in a minute.');
     if (typeof req.body?.password!=='string' || !timingSafeEqual(expected,digest(req.body.password))) {
@@ -42,18 +42,32 @@ export function privateDeployment(app:Express, env=process.env) {
       return res.status(401).type('html').send(form(true));
     }
     const token=randomBytes(32).toString('hex');
-    sessions.set(token,Date.now()+ttl);
+    sessions.set(token,{expiry:Date.now()+ttl});
     res.cookie(cookieName,token,{secure:true,httpOnly:true,sameSite:'strict',path:'/',maxAge:ttl});
     res.redirect(303,'/');
   });
   app.use((req,res,next)=>{
     const token=req.headers.cookie?.match(/(?:^|;\s*)__Host-campus=([a-f0-9]{64})(?:;|$)/)?.[1];
+    if(accounts && req.method==='POST' && ['/api/auth/login','/api/auth/register'].includes(req.path)){
+      const session:{expiry:number;userId?:string}={expiry:Date.now()+ttl};
+      res.locals.session=session;
+      res.locals.startSession=()=>{
+        if(token)sessions.delete(token);
+        const fresh=randomBytes(32).toString('hex');
+        sessions.set(fresh,session);
+        res.cookie(cookieName,fresh,{secure:true,httpOnly:true,sameSite:'strict',path:'/',maxAge:ttl});
+      };
+      return next();
+    }
+    if(accounts && !req.path.toLowerCase().startsWith('/api') && ['GET','HEAD'].includes(req.method))return next();
     if (!token || !sessions.has(token)) {
+      if(accounts)return res.status(401).json({error:'Sign in to continue.'});
       if(req.method==='GET' && req.accepts(['html','json'])==='html' && !req.path.startsWith('/api/'))
         return res.status(401).type('html').send(form());
       return res.status(401).json({error:'Unlock Campus Connect again by refreshing this page.'});
     }
     res.locals.workspace=true;
+    res.locals.session=sessions.get(token);
     if (req.method==='POST' && req.path==='/_lock') {
       sessions.delete(token);
       res.clearCookie(cookieName,{secure:true,httpOnly:true,sameSite:'strict',path:'/'});

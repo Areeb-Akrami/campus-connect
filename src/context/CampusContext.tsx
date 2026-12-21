@@ -30,7 +30,8 @@ export const CampusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     supabaseConfigured: false,
     githubConfigured: false,
   });
-  const [currentUserId, setCurrentUserId] = useState<string>('stu-priya');
+  const [currentUserId, setCurrentUserId] = useState<string>(import.meta.env.PROD?'':'stu-priya');
+  const [checked,setChecked]=useState(!import.meta.env.PROD);
   const [theme, setTheme] = useState<'light' | 'dark'>(() => {
     try {
       if (typeof window !== 'undefined' && window.localStorage) {
@@ -68,16 +69,22 @@ export const CampusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
   const refreshState = useCallback(async () => {
     try {
       const res = await fetch('/api/state');
+      if(res.status===401 && import.meta.env.PROD){
+        setCurrentUserId('');
+        if(location.pathname!=='/')location.replace('/');
+      }
       if (!res.ok) return;
       const data = (await res.json()) as {
+        currentUserId?:string;
         state: CampusStateSnapshot;
         integrations: IntegrationStatus;
       };
       if (data.state) setState(data.state);
+      if(data.currentUserId)setCurrentUserId(data.currentUserId);
       if (data.integrations) setIntegrations(data.integrations);
     } catch {
-      // Keep deterministic seed state if server is still booting
-    }
+      // Local previews can use seed data.
+    } finally {setChecked(true);}
   }, []);
 
   useEffect(() => {
@@ -119,6 +126,7 @@ export const CampusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
 
   const switchRolePreview = useCallback(
     (role: UserRole) => {
+      if(import.meta.env.PROD)return;
       const match = state.users.find((u) => u.role === role && u.status === 'active') || state.users[0];
       setCurrentUserId(match.id);
     },
@@ -129,6 +137,8 @@ export const CampusProvider: React.FC<{ children: React.ReactNode }> = ({ childr
     setCurrentUserId(user.id);
   }, []);
 
+  if(!checked)return <div className="p-6">Checking your session…</div>;
+  if(import.meta.env.PROD && !currentUserId && location.pathname!=='/')return <a href="/">Sign in to continue</a>;
   return (
     <CampusContext.Provider
       value={{
