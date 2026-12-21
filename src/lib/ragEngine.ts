@@ -168,7 +168,7 @@ function scoreChunk(
   boostDiagram: boolean,
   normalizedQueryLower = ''
 ): number {
-  if (queryTokens.length === 0) return 0.5;
+  if (queryTokens.length === 0) return 0;
   const headingLower = normalizeTextbookText(chunk.heading).toLowerCase();
   const chapterLower = normalizeTextbookText(chunk.chapter).toLowerCase();
   const bodyLower = normalizeTextbookText(chunk.text).toLowerCase();
@@ -233,7 +233,7 @@ export interface RetrievalResult {
 
 export function retrieveEvidence(
   query: string,
-  activeDocument: AcademicDocument,
+  activeDocument: Pick<AcademicDocument, 'id' | 'title' | 'pages' | 'totalPdfPages'>,
   currentPdfPage?: number
 ): RetrievalResult {
   const resolution = parseRagQuery(query);

@@ -129,7 +129,7 @@ export function parseStudentQuery(
       normalizedQuery
     );
   const asksForDiagram =
-    /\b(diagram|figure|fig\.?|neat\s+sketch|architecture|flowchart|block\s+diagram|illustrate|model|life\s*cycle|sdlc|process)\b/i.test(
+    /\b(draw|sketch|diagram|figure|fig\.?|architecture|flowchart|block\s+diagram|illustrate|model|life\s*cycle|sdlc|process)\b/i.test(
       normalizedQuery
     );
   const asksForComparison =
@@ -159,6 +159,11 @@ export function parseStudentQuery(
  * strictly scoped to the active subject. Uses strict topic specificity so
  * generic nouns ("model", "process") never trigger a false Scheme match.
  */
+function matchesIdentifiers(parsed: ParsedStudentQuery, text:string) {
+  const ids = parsed.normalizedQuery.match(/\b(?:ipv[46]|tcp|udp|icmp|hdlc|bgp|ospf|ftp|smtp|http|https|dns|dhcp|ssh|crc|arp|nat|imap4?|pop3?)\b/g) || [];
+  return !ids.length || ids.some(id=>new RegExp('\\b'+id+'\\b','i').test(text));
+}
+
 export function matchSchemeEntries(
   parsed: ParsedStudentQuery,
   entries: SubjectSchemeQuestionEntry[],
@@ -176,6 +181,10 @@ export function matchSchemeEntries(
     const matchedByQuestionNumber = Boolean(
       parsed.explicitQuestionRef && entryRef && parsed.explicitQuestionRef === entryRef
     );
+    if (parsed.explicitQuestionRef && !matchedByQuestionNumber) continue;
+    if (!matchesIdentifiers(parsed,entry.questionText+' '+entry.officialPoints.join(' '))) continue;
+    const year = parsed.rawQuery.match(/\b20\d\d\b/g);
+    if (year && parsed.explicitQuestionRef && !year.some(y=>entry.examSession.includes(y))) continue;
 
     const haystack = [
       entry.questionText,
@@ -222,7 +231,19 @@ export function matchSchemeEntries(
       }
     }
 
-    let score = topicScore + (matchedByQuestionNumber ? 60 : 0);
+    const topic = distinctiveQueryUnigrams.filter(k=>!/^(q\d+|20\d\d|question|ref|only)$/.test(k));
+    const titleWords = new Set(extractDomainKeywords(entry.questionText));
+    if (titleWords.has('format') && (titleWords.has('packet') || titleWords.has('segment'))) {
+      titleWords.add('header');
+      titleWords.add('fields');
+    }
+    if (/\btcp\s*\/\s*ip\b/i.test(parsed.rawQuery) && !/\btcp\s*\/\s*ip\b/i.test(entry.questionText)) continue;
+    if (/\bcongestion\b/i.test(parsed.rawQuery) && !titleWords.has('congestion')) continue;
+    const common = topic.filter(k=>titleWords.has(k)).length;
+    if (!matchedByQuestionNumber && topic.length && common === 0) continue;
+    if (!matchedByQuestionNumber && topic.length >= 3 && common < 2) continue;
+    if (!matchedByQuestionNumber && topic.includes('header') && !titleWords.has('header')) continue;
+    let score = topicScore + (matchedByQuestionNumber ? 60 : 0) + common * 16;
 
     if (
       parsed.asksForProsCons &&
@@ -335,7 +356,7 @@ export function retrieveSubjectPassages(
         }
       }
 
-      if (specificHits === 0 || score < 10) continue;
+      if (specificHits === 0 || score < 10 || !matchesIdentifiers(parsed,bodyText)) continue;
 
       if (chunk.embedding && chunk.embedding.length === queryEmbedding.length) {
         const sim = cosineSimilarity(queryEmbedding, chunk.embedding);
@@ -377,6 +398,7 @@ export function selectRelevantOriginalDiagrams(
   );
 
   const modeAllowed = scoped.filter((d) => {
+    if (d.sourceKind==='scheme' && d.id!==matchedScheme?.diagram?.id) return false;
     if (mode === 'scheme_only') return d.sourceKind === 'scheme';
     if (mode === 'textbook_only') return d.sourceKind === 'textbook';
     if (mode === 'notes_only') return d.sourceKind === 'lecture_notes';
@@ -388,6 +410,7 @@ export function selectRelevantOriginalDiagrams(
   const seenUrls = new Set<string>();
 
   for (const diagram of modeAllowed) {
+    if (diagram.isFullPageFallback || !matchesIdentifiers(parsed,diagram.caption+' '+diagram.title)) continue;
     if (seenUrls.has(diagram.imageUrl)) continue;
     seenUrls.add(diagram.imageUrl);
 
@@ -1481,9 +1504,7 @@ export function composeDeterministicSchemeAnswer(params: {
     lines.push('');
   }
 
-  lines.push(
-    `**Conclusion:** Thus, addressing the model structure alongside its merits and limitations provides a complete ${targetMarks}-mark exam-ready explanation aligned with the VTU marking rubric.`
-  );
+  lines.push('**Conclusion:** '+cleanSchemePointProse(params.schemeEntry.officialPoints.at(-1) || params.schemeEntry.questionText));
 
   return lines.join('\n').trim();
 }
@@ -1561,7 +1582,10 @@ export function buildGroundedSubjectAnswer(
   const schemeMatches = allowScheme
     ? matchSchemeEntries(parsed, schemeEntries, subjectCode)
     : [];
-  const primaryScheme = schemeMatches[0]?.entry || null;
+  const ambiguous = parsed.explicitQuestionRef && schemeMatches.length > 1 &&
+    schemeMatches[0].score - schemeMatches[1].score < 10 &&
+    schemeMatches[0].entry.questionText !== schemeMatches[1].entry.questionText;
+  const primaryScheme = ambiguous ? null : schemeMatches[0]?.entry || null;
   const secondarySchemes = schemeMatches.slice(1, 3).map((m) => m.entry);
 
   // Marks: When scheme matched, preserve official scheme marks unless student explicitly asked for another mark weight
@@ -1581,7 +1605,7 @@ export function buildGroundedSubjectAnswer(
   const textbookBundle: RetrievedTextbookBundle | null = allowTextbook
     ? preRetrievedBundle ||
       retrieveCompleteTextbookSections({
-        rawQuery: query,
+        rawQuery: primaryScheme && parsed.explicitQuestionRef ? primaryScheme.questionText : query,
         requestedMarks: targetMarks,
         resources: visibleSubjectResources,
         activeSubjectCode: subjectCode,
@@ -1593,6 +1617,8 @@ export function buildGroundedSubjectAnswer(
       })
     : null;
 
+  if (textbookBundle) textbookBundle.selectedSections = textbookBundle.selectedSections.filter(
+    m=>matchesIdentifiers(parsed,m.unit.fullText));
   // Also keep ranked textbook page passages for inline Scheme point expansion or fallback
   const textbookPassages: RankedResourcePassage[] = allowTextbook
     ? textbookBundle && textbookBundle.selectedSections.length > 0
@@ -1662,7 +1688,7 @@ export function buildGroundedSubjectAnswer(
   const candidatePool: SubjectExtractedDiagram[] = [];
   const seenCandUrls = new Set<string>();
   const addCandidate = (diag: SubjectExtractedDiagram | undefined) => {
-    if (!diag || seenCandUrls.has(diag.imageUrl)) return;
+    if (!diag || diag.isFullPageFallback || seenCandUrls.has(diag.imageUrl)) return;
     if (!resourceBelongsToSubject(diag.subjectCode, subjectCode)) return;
     if (mode === 'scheme_only' && diag.sourceKind !== 'scheme') return;
     if (mode === 'textbook_only' && diag.sourceKind !== 'textbook') return;
@@ -1899,7 +1925,21 @@ export function buildGroundedSubjectAnswer(
       downloadFileName: primaryScheme.downloadFileName,
     });
 
-    if (!isSchemeOnlyMode) {
+    const fields = !isSchemeOnlyMode && textbookBundle && /\b(fields?|header|packet format)\b/i.test(query+' '+primaryScheme.questionText)
+      ? buildStructuredTextbookVtuSections({bundle:textbookBundle,targetMarks,mode}).find(s=>s.id.startsWith('sec-fields-'))
+      : undefined;
+    if (fields) {
+      const matching = textbookPassages.filter(p=>fields.bullets.some(b=>b.lead && p.chunk.text.includes(b.lead) && p.chunk.text.includes(b.text.slice(0,20))));
+      pushPassageCitations(matching.length ? matching : textbookPassages.slice(0,2),'textbook');
+      composedAnswer = [
+        '### Official scheme · '+primaryScheme.totalMarks+' marks [S1]',
+        primaryScheme.marksBreakdown,
+        ...primaryScheme.officialPoints.map(p=>'- '+p),
+        '### '+fields.heading+' '+citations.slice(1).map(c=>'[S'+c.index+']').join(' '),
+        ...fields.bullets.map(b=>'- **'+b.lead+'** — '+b.text),
+      ].join('\n\n');
+      for (const b of expandedPointBullets) { delete b.expansion; delete b.expansionSource; }
+    } else if (!isSchemeOnlyMode) {
       // Bucket scheme points by rubric & run per-bucket BM25 + semantic retrieval with strict cutoff
       const buckets = bucketSchemePoints(primaryScheme);
       const eligibleBucketResources = visibleSubjectResources.filter((r) => {
@@ -1921,7 +1961,7 @@ export function buildGroundedSubjectAnswer(
           preferredTextbookId,
           maxResults: mode === 'detailed_learning' ? 4 : mode === 'quick_revision' ? 2 : 3,
         });
-        bucket.retrievedExcerpts = retrieved.map((ex) => {
+        bucket.retrievedExcerpts = retrieved.filter(ex=>matchesIdentifiers(parsed,ex.text)).map((ex) => {
           const matchedEntry = corpus.entries.find(
             (e) => e.chunk.id === ex.chunkId && e.resource.id === ex.resourceId
           );
@@ -2002,7 +2042,10 @@ export function buildGroundedSubjectAnswer(
         : `Textbook-Based VTU Answer (${targetMarks} Marks · No Matching Scheme Found)`
       : `Lecturer Notes VTU Answer (${targetMarks} Marks · No Matching Scheme Found)`;
 
-    if (hasStructuredBundle && textbookBundle) {
+    const shortPassage = textbookBundle?.selectedSections.length===1 &&
+      textbookBundle.selectedSections[0].unit.fullText.length<850 &&
+      !/\bfields?\b/i.test(query);
+    if (hasStructuredBundle && textbookBundle && !shortPassage) {
       // Build full section-aware VTU answer (8-mark detailed OR 5-mark Quick Revision OR Comparison Table)
       const builtSections = buildStructuredTextbookVtuSections({
         bundle: textbookBundle,
@@ -2120,6 +2163,7 @@ export function buildGroundedSubjectAnswer(
       const explanationItems = allRanked
         .filter((s) => s !== defItem && !exampleSet.has(s.sentence))
         .slice(0, mainPointBudget);
+      const closing = targetMarks>=6 && explanationItems.length>1 ? explanationItems.pop() : undefined;
 
       if (explanationItems.length > 0) {
         sections.push({
@@ -2148,6 +2192,8 @@ export function buildGroundedSubjectAnswer(
         });
       }
 
+      if (closing) sections.push({id:'sec-conclusion',kind:'textbook_conclusion',heading:'Conclusion',
+        sourceTag:primarySourceTitle,bullets:[{text:closing.sentence}]});
       if (usingTextbook) pushPassageCitations(textbookPassages, 'textbook');
       if (mode !== 'textbook_only') pushPassageCitations(notesPassages, 'lecture_notes');
     }
@@ -2192,9 +2238,13 @@ export function buildGroundedSubjectAnswer(
     });
   }
 
+  if (primaryScheme && primaryScheme.totalMarks!==targetMarks) {
+    statusNotice = 'Official scheme: '+primaryScheme.totalMarks+' marks. The '+targetMarks+'-mark version is a study adaptation. '+(statusNotice||'');
+  }
+  if (ambiguous) statusNotice = 'Several schemes use this question number. Select one exam session in Sources or include the question wording.';
   const questionHeading = primaryScheme
     ? `${primaryScheme.questionNumber}: ${primaryScheme.questionText} (${targetMarks} Marks)`
-    : `${parsed.rawQuery} (${targetMarks} Marks)`;
+    : /\b\d+\s*marks?\b/i.test(parsed.rawQuery) ? parsed.rawQuery : `${parsed.rawQuery} (${targetMarks} Marks)`;
 
   // Build crisp copyable plain-text output
   const plainLines: string[] = [

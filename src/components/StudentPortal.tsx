@@ -8,6 +8,7 @@ import {
   CalendarClock,
   CheckCircle2,
   ClipboardCheck,
+  FileCheck2, FlaskConical,
   ClipboardList,
   ExternalLink,
   FileSearch,
@@ -26,6 +27,7 @@ import {
 import { useCampus } from '../context/CampusContext';
 import { canAccessDocument } from '../lib/learningLogic';
 import { ExamIntelligenceHub, type ExamIntelligenceTabId } from './ExamIntelligenceHub';
+import { LabVivaPracticeView } from './LabVivaPracticeView';
 import { PdfUploadModal } from './PdfUploadModal';
 import { PortalShell, type NavItem, type NavSection } from './PortalShell';
 
@@ -77,6 +79,7 @@ export const StudentPortal: React.FC = () => {
   const navItems: NavItem[] = [
     { id: 'overview', label: 'Overview', icon: <LayoutDashboard className="h-4 w-4" /> },
     { id: 'library', label: 'Subjects & Library', icon: <BookOpen className="h-4 w-4" /> },
+    { id: 'lab-viva', label: 'Lab & Viva Practice', icon: <FlaskConical className="h-4 w-4" /> },
     { id: 'assignments', label: 'Assignments', icon: <ClipboardList className="h-4 w-4" />, badge: state.assignments.length },
     { id: 'doubts', label: 'Doubt Exchange', icon: <MessageSquare className="h-4 w-4" /> },
     { id: 'announcements', label: 'Announcements', icon: <Bell className="h-4 w-4" />, badge: unreadNotifCount },
@@ -104,6 +107,7 @@ export const StudentPortal: React.FC = () => {
       badge: state.examIntelligence.syncSources.vtu_sync.itemsCount || undefined,
     },
     { id: 'exam-generator', label: 'AI Paper Generator', icon: <FileSpreadsheet className="h-4 w-4" /> },
+    { id: 'exam-evaluator', label: 'Answer Evaluator', icon: <FileCheck2 className="h-4 w-4" /> },
     { id: 'exam-planner', label: 'Exam Prep Planner', icon: <CalendarClock className="h-4 w-4" /> },
   ];
 
@@ -119,6 +123,7 @@ export const StudentPortal: React.FC = () => {
     tab === 'exam-analytics' ||
     tab === 'exam-important' ||
     tab === 'exam-schemes' ||
+    tab === 'exam-evaluator' ||
     tab === 'exam-generator' ||
     tab === 'exam-planner';
 
@@ -926,6 +931,7 @@ export const StudentPortal: React.FC = () => {
         </div>
       )}
 
+      {activeTab === 'lab-viva' && <LabVivaPracticeView />}
       {/* EXAM INTELLIGENCE MODULE (Standalone Student Section) */}
       {isExamIntelligenceTab(activeTab) && (
         <ExamIntelligenceHub

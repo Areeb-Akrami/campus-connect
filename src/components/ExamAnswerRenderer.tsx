@@ -17,7 +17,7 @@ import type { ExtractedFigure } from '../types/campus';
 interface ExamAnswerRendererProps {
   content: string;
   figures?: ExtractedFigure[];
-  onJumpToPage?: (pdfPage: number) => void;
+  onJumpToPage?: (pdfPage: number, figure?: ExtractedFigure) => void;
 }
 
 type Block =
@@ -200,7 +200,7 @@ function isolateFigureTokens(raw: string): string {
   return text;
 }
 
-function parseExamMarkdown(raw: string): Block[] {
+export function parseExamMarkdown(raw: string): Block[] {
   const lines = isolateFigureTokens(raw).replace(/\r\n/g, '\n').split('\n');
   const blocks: Block[] = [];
   let i = 0;
@@ -519,7 +519,7 @@ const BoxDiagramCard: React.FC<{ title?: string; code: string }> = ({ title, cod
 
 const OriginalTextbookFigureCard: React.FC<{
   figure: ExtractedFigure;
-  onJumpToPage?: (pdfPage: number) => void;
+  onJumpToPage?: (pdfPage: number, figure?: ExtractedFigure) => void;
 }> = ({ figure, onJumpToPage }) => {
   const [zoomOpen, setZoomOpen] = useState(false);
   const [zoomScale, setZoomScale] = useState(1);
@@ -581,6 +581,7 @@ const OriginalTextbookFigureCard: React.FC<{
             referrerPolicy="no-referrer"
             onError={() => setImageFailed(true)}
             onClick={() => {
+              if (onJumpToPage) return onJumpToPage(figure.pdfPage,figure);
               setZoomScale(1);
               setZoomOpen(true);
             }}
@@ -595,7 +596,7 @@ const OriginalTextbookFigureCard: React.FC<{
           {onJumpToPage && (
             <button
               type="button"
-              onClick={() => onJumpToPage(figure.pdfPage)}
+              onClick={() => onJumpToPage(figure.pdfPage,figure)}
               className="inline-flex items-center gap-1 font-mono text-[11px] font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline whitespace-nowrap shrink-0"
             >
               <BookOpen className="h-3 w-3" />

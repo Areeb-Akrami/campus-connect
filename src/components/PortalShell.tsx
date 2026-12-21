@@ -384,6 +384,9 @@ export const PortalShell: React.FC<PortalShellProps> = ({
               <LogOut className="h-3.5 w-3.5" />
               Back to Landing Page
             </button>
+            {import.meta.env.PROD && <form method="post" action="/_lock">
+              <button type="submit" className="w-full py-3 text-sm font-semibold underline">Lock workspace</button>
+            </form>}
           </div>
           <button
             type="button"

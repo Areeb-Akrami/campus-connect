@@ -31,6 +31,7 @@ import { generateDocumentStudyPack } from './studyPackGenerator';
 import { generateBatchEmbeddings384, upsertDocumentChunksToQdrant } from './qdrantVectorStore';
 import {
   buildGroundedSubjectAnswer,
+  matchSchemeEntries, parseStudentQuery,
   composeDeterministicSchemeAnswer,
   computeLightweightTextEmbedding,
   extractDomainKeywords,
@@ -185,6 +186,11 @@ async function renderPdfPageToAsset(
 }
 
 async function getImageDimensions(imagePath: string): Promise<{ width: number; height: number }> {
+  if (imagePath.endsWith('.png') && fs.existsSync(imagePath)) {
+    const header = Buffer.from(readFileMagicHeader(imagePath,24));
+    if (header.length>=24 && header.toString('ascii',12,16)==='IHDR')
+      return {width:header.readUInt32BE(16),height:header.readUInt32BE(20)};
+  }
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
     const { stdout } = await execFileAsync('python', [scriptPath, 'dims', imagePath], {
@@ -332,7 +338,51 @@ interface VerifiedScannedSchemeSpec {
   };
 }
 
+// BCS502, Dec 2025 / Jan 2026. Questions on pp.1–2 and handwritten
+// marking instructions on pp.5–12. Page 4 belongs to a different subject.
+// Each row lists the first rubric page, printed total and paraphrased criteria.
+const networkRubric: [string,number,number,string,string,string][] = [
+  ['1a',5,6,'Explain fundamental characteristics and data representation in data communication.','Characteristics: 3, Representation: 3','Delivery, accuracy, timeliness and jitter.|Text, numbers, images, audio and video.'],
+  ['1b',5,6,'Discuss types of connection and basic network topologies.','Connections: 3, Topologies: 3','Point-to-point and multipoint links.|Show mesh, star, bus and ring topologies.'],
+  ['1c',5,8,'Explain packet switching and circuit switching with neat diagrams.','Circuit switching: 4, Packet switching: 4','Show the dedicated path, setup, transfer and teardown.|Show packet exchange and store-and-forward queues (continued on page 6).'],
+  ['2a',6,8,'Explain the layers of the TCP/IP protocol suite.','Diagram: 2, Logical connections: 2, Layer explanation: 4','Draw the TCP/IP protocol stack.|Explain logical communication between peer objects.|Describe each layer.'],
+  ['2b',6,12,'Explain types of packet switched networks and evaluate the total delay time of both.','Network types: 6, Delay: 6','Compare datagram and virtual circuit networks.|Show both delay diagrams and total delay calculations, including setup and teardown for virtual circuits (page 7).'],
+  ['3a',7,8,'Explain types of errors and Hamming distance. Find distances for (000,011) and (10101,11110).','Errors: 3, Hamming distance: 2, Calculation: 3','Show single-bit and burst errors.|Count differing bit positions in equal-length words.|Solve both pairs.'],
+  ['3b',7,12,'Describe the working of CRC encoder and decoder. Perform division for dataword 1001 and divisor 1011.','Diagrams: 4, Explanation: 3, Division: 5','Show encoder and decoder diagrams.|Explain CRC operation.|Demonstrate division and receiver checking.'],
+  ['4a',8,6,'Explain stop-and-wait protocol with FSM.','Sender: 3, Receiver: 3','Show and explain sender states, timer and ACK handling.|Show receiver transitions and response to corrupted frames.'],
+  ['4b',8,8,'Explain the three types of frames in HDLC.','Information: 3, Supervisory: 2, Unnumbered: 3','Draw and explain I, S and U frames with their fields and purposes.'],
+  ['4c',8,6,'Discuss controlled-access protocol using reservation method.','Explanation: 3, Diagram: 3','Explain reservation before transmission.|Show reservation slots and the direction of packet movement.'],
+  ['5a',9,6,'Explain the services offered by the network layer.','Services: 6','Error, flow and congestion control, quality of service and security.'],
+  ['5b',9,8,'Define address space. Differentiate between classful addressing and classless addressing.','Address space: 2, Classful: 3, Classless: 3','Address count for b bits and IPv4.|Address classes and masks.|Variable prefixes, slash notation and masks.'],
+  ['5c',9,6,'Explain Network Address Resolution (NAT) with a neat diagram.','Diagram: 3, Explanation: 3','Show private and public addressing around the NAT router.|Explain address translation.'],
+  ['6a',9,6,'Explain IPv6 packet format in detail.','Diagram: 3, Explanation: 3','Diagram: show the 40-byte IPv6 base header followed by the payload.|Explanation: cover version, traffic class, flow label, payload length, next header, hop limit, source address and destination address.'],
+  ['6b',9,7,'Discuss distance vector routing highlighting the importance of distance vector.','Equations: 2, Algorithm: 2, Diagram and explanation: 3','Explain the Bellman-Ford distance equation.|Describe the algorithm.|Show distance-vector updates (continued on page 10).'],
+  ['6c',10,7,'Describe BGP protocol in detail.','Definition and types: 4, Diagram and explanation: 3','Define BGP and discuss eBGP and iBGP.|Provide an explained diagram.'],
+  ['7a',10,5,'Explain the concept of port numbers mentioning ICANN ranges.','Definitions: 2, Diagram and explanation: 2, Ranges: 1','Distinguish process and host identifiers.|Illustrate port addressing.|State well-known, registered and dynamic ranges.'],
+  ['7b',10,9,'Explain Go-Back-N protocol.','Sequence and ACK numbers: 2, Send window: 2, Sliding window: 2, Receive window: 3','Cover sequence numbers and acknowledgements.|Show and explain the send window, window movement, receive window and packet reception.'],
+  ['7c',10,6,'Explain TCP segment format with a neat diagram.','Diagram: 4, Explanation: 2','Draw the TCP segment format.|Explain the header fields.'],
+  ['8a',11,8,'Discuss the connection establishment in TCP using three-way handshaking.','Diagram: 4, Explanation: 4','Draw the three-way handshake.|Explain the SYN and ACK flags in the exchange.'],
+  ['8b',11,4,'Explain error control in TCP using acknowledgement.','Error control: 4','Explain cumulative ACK and selective ACK and how acknowledgements are generated.'],
+  ['8c',11,8,'Discuss the three algorithms to handle congestion in TCP.','Slow start: 3, Congestion avoidance: 3, Fast recovery: 2','Show and explain exponential growth and additive increase.|Explain fast recovery after duplicate acknowledgements.'],
+  ['9a',11,5,'Discuss application layer paradigms with neat diagrams.','Client server: 2.5, Peer to peer: 2.5','Explain and illustrate client-server and peer-to-peer communication.'],
+  ['9b',12,7,'Explain the use of sockets in process-to-process communication.','Socket address: 3, Explanation and diagram: 4','Show IP address and port number.|Explain local and remote socket addresses with a diagram.'],
+  ['9c',12,8,'Discuss connection types in HTTP with formats of various messages.','Connection types: 4, Message formats: 4','Explain persistent and non-persistent connections.|Show request and response formats with explanations.'],
+  ['10a',12,8,'Explain POP3 and IMAP4 protocols.','POP: 4, IMAP: 4','Give an explained diagram for each mail access protocol.'],
+  ['10b',12,4,'Discuss applications of SSH protocol.','Applications: 4','Remote login, file transfer and port forwarding.'],
+  ['10c',12,8,'Explain resolution in DNS.','Recursive: 4, Iterative: 4','Explain name-to-address mapping.|Show and explain recursive and iterative resolution.'],
+];
+
 const VERIFIED_SCANNED_SCHEMES: Record<string, VerifiedScannedSchemeSpec[]> = {
+  'd8b9700e62d403156e83e064c80a1dee93ec8a69ba16242626cf1ab27f3df3bd': networkRubric.map(
+    ([ref,pdfPage,totalMarks,questionText,marksBreakdown,points]):VerifiedScannedSchemeSpec=>({
+      questionNumber:'Q'+ref.slice(0,-1)+'('+ref.slice(-1)+')',
+      moduleNumber:Math.ceil(parseInt(ref)/2) as VerifiedScannedSchemeSpec['moduleNumber'],
+      pdfPage,totalMarks,questionText,marksBreakdown,officialPoints:points.split('|'),
+      keywords:extractDomainKeywords(questionText),
+      diagramSpec:ref==='6a'?{fileName:'ipv6_header_q6a.png',title:'IPv6 packet format',
+        caption:'IPv6 packet and base header',bboxNormalized:[190,675,815,845],
+        topicTags:['ipv6'],keywords:['ipv6','packet','header']}:undefined
+    })),
   // Real cached BCS501 Dec 2025 - Jan 2026 Scheme & Solutions (`sch_bcs501.pdf`)
   '596f857c63ed2814d0ec4209c9a2a5948b416bcd1e50c3421c10287bacd315fe': [
     {
@@ -901,7 +951,7 @@ async function extractPdfPagesRaw(
 /**
  * Parses text-layer VTU Scheme of Evaluation PDFs dynamically into structured entries.
  */
-function parseTextLayerSchemePages(params: {
+export function parseTextLayerSchemePages(params: {
   schemeDocId: string;
   sha256: string;
   subjectCode: string;
@@ -913,16 +963,15 @@ function parseTextLayerSchemePages(params: {
   pages: Array<{ pdfPage: number; text: string }>;
 }): SubjectSchemeQuestionEntry[] {
   const entries: SubjectSchemeQuestionEntry[] = [];
-  const qRegex = /(?:^|\n)\s*(?:Q\.?\s*)?(\d{1,2})\s*[\.\(\s]*([a-e])\)\s*([^\n]+(?:\n(?!(?:Q\.?\s*)?\d{1,2}\s*[\.\(\s]*[a-e]\))[^\n]+)*)/gi;
+  const qRegex = /^[ \t]*(?:Q\.?[ \t]*)?(\d{1,2})[ \t.]*\(?([a-e])[.)][ \t]*/gmi;
 
   for (const p of params.pages) {
     if (!p.text || p.text.replace(/\s+/g, '').length < 40) continue;
-    let match: RegExpExecArray | null;
-    qRegex.lastIndex = 0;
-    while ((match = qRegex.exec(p.text)) !== null) {
+    const starts = Array.from(p.text.matchAll(qRegex));
+    for (const [i,match] of starts.entries()) {
       const qNum = Number(match[1]);
       const sub = match[2].toLowerCase();
-      const body = match[3].trim();
+      const body = p.text.slice(match.index!+match[0].length,starts[i+1]?.index).trim();
       if (qNum < 1 || qNum > 10 || body.length < 15) continue;
 
       const lines = body
@@ -930,8 +979,11 @@ function parseTextLayerSchemePages(params: {
         .map((l) => l.trim())
         .filter((l) => l.length > 4);
       const firstLine = lines[0] || body.slice(0, 140);
-      const marksMatch = body.match(/\b(\d{1,2})\s*(?:marks?|m)\b/i);
-      const totalMarks = marksMatch ? Number(marksMatch[1]) : 8;
+      const marksMatch = firstLine.match(/\b(\d{1,2})\s*(?:marks?|m)\b/i)
+        || body.match(/(?:^|\n)\s*(?:total(?: marks)?\s*[:=-]?\s*)?(\d{1,2})\s*(?:marks?|m)\b/im);
+      if (!marksMatch || lines.length<2) continue;
+      const totalMarks = Number(marksMatch[1]);
+      if (totalMarks<1 || totalMarks>100) continue;
       const modNum = Math.min(5, Math.max(1, Math.ceil(qNum / 2))) as 1 | 2 | 3 | 4 | 5;
 
       entries.push({
@@ -949,7 +1001,7 @@ function parseTextLayerSchemePages(params: {
         questionText: firstLine.slice(0, 220),
         totalMarks,
         marksBreakdown: marksMatch ? `${totalMarks} Marks (Extracted from Scheme PDF Page ${p.pdfPage})` : `${totalMarks} Marks`,
-        officialPoints: lines.slice(0, 8),
+        officialPoints: lines.slice(1, 16),
         pdfPage: p.pdfPage,
         keywords: extractDomainKeywords(body).slice(0, 18),
       });
@@ -962,7 +1014,7 @@ function parseTextLayerSchemePages(params: {
  * Loads or indexes all VTU Sync Scheme of Evaluation entries & exact original diagrams
  * strictly for the requested subject code.
  */
-async function loadIndexedSchemesForSubject(normalizedCode: string): Promise<{
+async function loadIndexedSchemesForSubject(normalizedCode: string, indexedOnly = false): Promise<{
   entries: SubjectSchemeQuestionEntry[];
   diagrams: SubjectExtractedDiagram[];
   schemeSummaries: SubjectResourceInventory['schemes'];
@@ -989,7 +1041,7 @@ async function loadIndexedSchemesForSubject(normalizedCode: string): Promise<{
     }
 
     // Download & verify scheme PDF on-demand if not yet cached locally
-    if (!pdfPath) {
+    if (!pdfPath && !indexedOnly) {
       const verified = await getVerifiedCatalogPdf('scheme', sc.id).catch(() => null);
       if (verified && verified.ok) {
         sha256 = verified.sha256;
@@ -1004,12 +1056,12 @@ async function loadIndexedSchemesForSubject(normalizedCode: string): Promise<{
     let docEntries: SubjectSchemeQuestionEntry[] = [];
     let docDiagramsCount = 0;
 
-    if (sha256 && pdfPath && fs.existsSync(pdfPath)) {
+    if (sha256 && pdfPath && fs.existsSync(pdfPath) && await computeSha256File(pdfPath) === sha256) {
       const verifiedSpecs = VERIFIED_SCANNED_SCHEMES[sha256];
       if (verifiedSpecs) {
         for (const spec of verifiedSpecs) {
           let diagram: SubjectExtractedDiagram | undefined;
-          if (spec.diagramSpec) {
+          if (spec.diagramSpec && (!indexedOnly || resolveChatbotAssetFile(sha256,spec.diagramSpec.fileName).ok)) {
             const extracted = await extractOriginalCroppedDiagram({
               pdfPath,
               sha256,
@@ -1072,12 +1124,13 @@ async function loadIndexedSchemesForSubject(normalizedCode: string): Promise<{
         // Dynamic cache check or live text-layer extraction for all other VTU subject schemes
         const cachePath = resolveConfinedPath(CHATBOT_SCHEME_INDEX_DIR, `${sha256}.json`);
         const cached = readJsonSafe<SubjectSchemeQuestionEntry[]>(cachePath);
-        if (cached && Array.isArray(cached) && cached.length > 0) {
+        if (cached && Array.isArray(cached) && cached.length > 0 &&
+          cached.every(e=>e.marksBreakdown?.includes('Extracted from Scheme PDF') && e.officialPoints[0]!==e.questionText && e.schemeDocId===sc.id)) {
           docEntries = cached;
         } else {
           try {
             const buf = fs.readFileSync(pdfPath);
-            const extractedRaw = await extractPdfPagesRaw(buf, 20);
+            const extractedRaw = await extractPdfPagesRaw(buf, 100);
             const rawPages = extractedRaw.pages;
             pageCount = pageCount || extractedRaw.totalPages || rawPages.length;
             docEntries = parseTextLayerSchemePages({
@@ -1091,7 +1144,7 @@ async function loadIndexedSchemesForSubject(normalizedCode: string): Promise<{
               downloadFileName,
               pages: rawPages,
             });
-            if (docEntries.length > 0) {
+            if (!indexedOnly && docEntries.length > 0) {
               writeJsonAtomic(cachePath, docEntries);
             }
           } catch {
@@ -1116,6 +1169,28 @@ async function loadIndexedSchemesForSubject(normalizedCode: string): Promise<{
   }
 
   return { entries: allEntries, diagrams: allDiagrams, schemeSummaries };
+}
+
+export async function evaluatorSchemes(code:string) {
+  const {entries} = await loadIndexedSchemesForSubject(code,true);
+  // Require explicit marks and an indexed rubric.
+  return entries.filter(e => e.subjectCode === code && e.totalMarks > 0 && e.officialPoints.length &&
+    (VERIFIED_SCANNED_SCHEMES[e.sha256] || e.marksBreakdown.includes('Extracted from Scheme PDF')));
+}
+
+export function selectEvaluationScheme(code:string, query:string, entries:SubjectSchemeQuestionEntry[], id?:string) {
+  if (id) return entries.find(e => e.id===id && e.questionText===query);
+  const parsed = parseStudentQuery(query);
+  const matches = matchSchemeEntries(parsed,entries,code);
+  if (parsed.explicitQuestionRef) {
+    const exact = matches.filter(m=>m.matchedByQuestionNumber);
+    return exact.length===1 ? exact[0].entry : undefined;
+  }
+  const best = matches[0];
+  if (!best || best.score===matches[1]?.score) return;
+  const words = extractDomainKeywords(query).filter(w=>!w.includes(' '));
+  const title = best.entry.questionText.toLowerCase();
+  if (words.length && words.filter(w=>title.includes(w)).length >= Math.ceil(words.length*0.6)) return best.entry;
 }
 
 /**
@@ -2941,7 +3016,57 @@ RULES:
  * - Matching Scheme exists → Bucket points, retrieve BM25/dense passages per bucket, compose real VTU prose (Gemini -> Ollama -> Groq -> deterministic fallback), and verify mandatory coverage.
  * - No matching Scheme → Switch cleanly to normal Textbook-Based / Notes VTU Answer Format + exact original diagrams.
  */
+async function findCroppedFigure(query:string, resources:SubjectUploadedResource[], answer:SubjectChatAnswerPayload) {
+  const parsed = parseStudentQuery(query);
+  if (!parsed.asksForDiagram) return [];
+  const words = parsed.keywords.filter(k=>!k.includes(' ') && k.length>=3);
+  const candidates = [];
+  for (const resource of resources) {
+    if (!/^subres-[a-zA-Z0-9-]+$/.test(resource.id) || resource.fileType!=='pdf' || !SAFE_HASH_RE.test(resource.sha256)) continue;
+    const cited = answer.citations.filter(c=>c.pdfUrl===resource.pdfUrl && c.pdfPage);
+    if (!cited.length) continue;
+    for (const page of resource.pages) {
+      if (!cited.some(c=>Math.abs(c.pdfPage!-page.pdfPage)<=2)) continue;
+      for (const match of page.text.matchAll(/^Fig(?:ure)?\.?\s*(\d+(?:\.\d+)*)\s+([^\n]{3,120})$/gmi)) {
+        const caption = match[0].trim();
+        const terms = extractDomainKeywords(match[2]);
+        const hits = words.filter(k=>terms.includes(k));
+        if (!hits.length || words.some(w=>/\d/.test(w) && !terms.includes(w))) continue;
+        if (hits.length<2 && !hits.some(k=>/\d/.test(k) || k.length>=6)) continue;
+        const score = hits.length*10 + Number(cited.some(c=>c.pdfPage===page.pdfPage))*4
+          - Number(/header/i.test(query) && /payload/i.test(caption))*6;
+        candidates.push({resource,page,caption,number:match[1],score});
+      }
+    }
+  }
+  for (const {resource:r,page,caption,number} of candidates.sort((a,b)=>b.score-a.score).slice(0,2)) {
+    const file = 'crop_'+page.pdfPage+'_'+number.replaceAll('.','_')+'.png';
+    const dir = resolveConfinedPath(CHATBOT_ASSETS_DIR,r.sha256);
+    const out = resolveConfinedPath(dir,file);
+    try {
+      fs.mkdirSync(dir,{recursive:true});
+      if (!fs.existsSync(out)) {
+        await execFileAsync('python',[path.resolve('src/lib/pdfHelper.py'),'figure',
+          resolveConfinedPath(SUBJECT_RESOURCE_FILES_DIR,r.id+'.pdf'),String(page.pdfPage),number,out],{timeout:12000});
+      }
+      if (!fs.existsSync(out)) continue;
+      const dims = await getImageDimensions(out);
+      if (!dims.width || !dims.height) continue;
+      const diagram:SubjectExtractedDiagram = {
+        id:'crop-'+r.id+'-'+number,subjectCode:r.subjectCode,title:caption,caption,sourceKind:r.kind,
+        sourceTitle:r.title,sourceLabel:resolveUploadSourceLabel(r),pdfPage:page.pdfPage,printedPage:page.printedPage,
+        imageUrl:'/api/exam-intelligence/chatbot-assets/'+r.sha256+'/'+file,...dims,isFullPageFallback:false,
+        extractionNote:'Cropped from the captioned textbook figure.',sourcePdfUrl:r.pdfUrl,downloadFileName:r.downloadFileName,
+        keywords:extractDomainKeywords(caption),topicTags:[],
+      };
+      return [diagram];
+    } catch { continue; }
+  }
+  return [];
+}
+
 export async function answerSubjectChatbotQuestion(params: {
+  excludedSourceIds?: string[];
   subjectCode: string;
   query: string;
   mode: SubjectChatbotAnswerMode;
@@ -2963,7 +3088,7 @@ export async function answerSubjectChatbotQuestion(params: {
 
   const [dataset, schemeData] = await Promise.all([
     getSubjectDataset(normalizedCode),
-    loadIndexedSchemesForSubject(normalizedCode),
+    loadIndexedSchemesForSubject(normalizedCode,params.disableLlm===true),
   ]);
   const uploadedResources = loadSubjectUploadedResources(
     normalizedCode,
@@ -2975,15 +3100,17 @@ export async function answerSubjectChatbotQuestion(params: {
     }
   );
 
-  const readyResources = uploadedResources.filter((r) => resourceIsReady(r));
+  const excluded = new Set(params.excludedSourceIds);
+  const readyResources = uploadedResources.filter((r) => resourceIsReady(r) && !excluded.has(r.id));
+  const entries = schemeData.entries.filter(e=>!excluded.has(e.schemeDocId));
 
   const allDiagrams: SubjectExtractedDiagram[] = [
-    ...schemeData.diagrams,
+    ...entries.flatMap(e=>e.diagram ? [e.diagram] : []),
     ...readyResources.flatMap((r) => r.diagrams),
   ];
 
   // Step 1: Deterministic grounded retrieval, dynamic formatting, bucket parsing & fallback prose
-  let grounded = buildGroundedSubjectAnswer({
+  const inputs = {
     subjectCode: dataset.subjectCode,
     subjectName: dataset.subjectName,
     query: trimmedQuery,
@@ -2992,11 +3119,14 @@ export async function answerSubjectChatbotQuestion(params: {
     viewerId: params.viewerId,
     viewerRole: params.viewerRole,
     preferredTextbookId: params.preferredTextbookId,
-    schemeEntries: schemeData.entries,
+    schemeEntries: entries,
     uploadedResources: readyResources,
     pyqQuestions: dataset.extractedQuestions,
     allDiagrams,
-  });
+  };
+  let grounded = buildGroundedSubjectAnswer(inputs);
+  const priorityExtractedDiagrams = params.mode==='scheme_only' ? [] : await findCroppedFigure(trimmedQuery,readyResources,grounded);
+  if (priorityExtractedDiagrams.length) grounded = buildGroundedSubjectAnswer({...inputs,priorityExtractedDiagrams});
 
   if (params.disableLlm) {
     return grounded;
@@ -3026,7 +3156,8 @@ export async function answerSubjectChatbotQuestion(params: {
         viewerId: params.viewerId,
         viewerRole: params.viewerRole,
         preferredTextbookId: params.preferredTextbookId,
-        schemeEntries: schemeData.entries,
+        schemeEntries: entries,
+        priorityExtractedDiagrams,
         uploadedResources: readyResources,
         pyqQuestions: dataset.extractedQuestions,
         allDiagrams,
@@ -3043,8 +3174,9 @@ export async function answerSubjectChatbotQuestion(params: {
     grounded.schemeBuckets
   ) {
     const matchedSchemeEntry =
-      schemeData.entries.find(
+      entries.find(
         (e) =>
+          e.pdfUrl === grounded.matchedScheme!.pdfUrl &&
           e.questionNumber === grounded.matchedScheme!.questionNumber &&
           e.examSession === grounded.matchedScheme!.examSession
       ) || {

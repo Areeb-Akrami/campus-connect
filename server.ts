@@ -1,5 +1,8 @@
 import 'dotenv/config';
 import express from 'express';
+import { registerKokoro } from './src/lib/kokoroServer.ts';
+import { registerGnani } from './src/lib/gnani.ts';
+import { privateDeployment, registerAvatar } from './src/lib/privateDeployment.ts';
 import fs from 'fs';
 import multer from 'multer';
 import path from 'path';
@@ -18,6 +21,8 @@ import {
 import {
   isConversationalQuery,
   generateConversationalResponse,
+  tutorContext,
+  needsTextbook,
 } from './src/lib/conversationalHelper.ts';
 import {
   chunkDocumentPages,
@@ -31,7 +36,12 @@ import {
   ocrScannedPageBatch,
   PdfPipelineError,
 } from './src/lib/pdfPipeline.ts';
-import { generateDocumentStudyPack } from './src/lib/studyPackGenerator.ts';
+import { generateDocumentStudyPack, generateScopedSummary, generatePageTargetedQuiz } from './src/lib/studyPackGenerator.ts';
+import { readStudentFiles, maxFileBytes } from './src/lib/studentFiles.ts';
+import { evaluateAnswer } from './src/lib/answerEvaluation.ts';
+import { evaluatorSchemes } from './src/lib/subjectChatbotService.ts';
+import { focuses, gradeViva, generateViva } from './src/lib/labViva.ts';
+import { canAccessDocument } from './src/lib/learningLogic.ts';
 import {
   classifyAnnouncementPriority,
   dispatchCriticalPushNotifications,
@@ -613,7 +623,76 @@ function ensureDocumentStudyPackGenerated(
 
 async function startServer() {
   const app = express();
+  privateDeployment(app);
+  const SAFE_ID_RE = /^(?!\.{1,2}$)[a-zA-Z0-9._-]+$/;
+  app.use('/api/ai/ask', express.json({limit:'61mb'}));
   app.use(express.json({ limit: '10mb' }));
+  registerKokoro(app);
+  registerGnani(app);
+  registerAvatar(app);
+
+  const practiceLimit = 20*1024*1024;
+  const field = (v:unknown) => typeof v === 'string' ? v.trim() : '';
+  const validCode = (code:string) => /^[A-Za-z0-9]{2,24}$/.test(code);
+  function practiceUpload(name:string):express.RequestHandler {
+    const single = multer({storage:multer.memoryStorage(),limits:{files:1,fileSize:practiceLimit,fields:10,fieldSize:100000}}).single(name);
+    return (req,res,next) => {
+      res.set('Cache-Control','no-store');
+      single(req,res,async err=>{
+        if(err || !req.body) return res.status(400).json({error:'Use one supported file up to 20 MB.'});
+        try {
+          const json = req.body[name];
+          if (json && req.file) throw new Error('Only one file allowed.');
+          const [file]=await readStudentFiles(json ? [json] : [],req.file?[req.file]:[],undefined,practiceLimit);
+          if (file && !(name==='answerSheet' ? /\.(png|jpe?g|webp|pdf)$/i : /\.(c|cpp|java|js|ts|py|sql|html|txt|md|png|jpe?g|webp|pdf)$/i).test(file.name))
+            throw new Error('Unsupported file for this workspace.');
+          res.locals.file=file;
+          next();
+        } catch { return res.status(400).json({error:'Invalid file type, size, encoding or signature.'}); }
+      });
+    };
+  }
+  app.get('/api/exam-intelligence/subject/:code/evaluator-questions',async(req,res)=>{
+    if(!validCode(req.params.code)) return res.sendStatus(400);
+    try {
+      const entries=await evaluatorSchemes(req.params.code.toUpperCase());
+      res.json(entries.map(({id,questionText,questionNumber,examSession,totalMarks})=>({id,questionText,questionNumber,examSession,totalMarks})));
+    } catch {res.status(503).json({error:'Scheme index unavailable.'});}
+  });
+  app.post('/api/exam-intelligence/subject/:code/evaluate-answer',practiceUpload('answerSheet'),async(req,res)=>{
+    const code=String(req.params.code).toUpperCase();
+    const questionQuery=field(req.body.questionQuery), typedAnswer=field(req.body.typedAnswer);
+    const requestedMarks=req.body.requestedMarks ? Number(req.body.requestedMarks) : undefined;
+    if(!validCode(code)||!questionQuery||questionQuery.length>2000||(!typedAnswer&&!res.locals.file)||
+      (requestedMarks!==undefined && (!Number.isInteger(requestedMarks)||requestedMarks<1||requestedMarks>100)))
+      return res.status(400).json({error:'Provide a subject, question, answer and valid marks (1–100).'});
+    const user=state.users.find(u=>u.id===req.body.userId);
+    const docs=user ? state.documents.filter(d=>canAccessDocument(user,d)) : [];
+    try {
+      const result=await evaluateAnswer(code,{questionQuery,typedAnswer:typedAnswer.slice(0,24000),requestedMarks,
+        customRubric:field(req.body.customRubric).slice(0,8000),schemeId:field(req.body.schemeId)},docs,res.locals.file);
+      res.status('error' in result ? 422 : 200).json(result);
+    } catch {res.status(503).json({error:'Evaluation unavailable. No marks assigned.'});}
+  });
+  app.post('/api/lab-viva/generate',practiceUpload('file'),async(req,res)=>{
+    const code=field(req.body.code || req.body.program).slice(0,24000);
+    const count=Number(req.body.count ?? 5), focus=field(req.body.focus)||'all';
+    if ((!code&&!res.locals.file)||!Number.isInteger(count)||count<1||count>8||!focuses.includes(focus))
+      return res.status(400).json({error:'Supply a program or file, focus and 1–8 questions.'});
+    const result=await generateViva({code,count,focus,title:field(req.body.title).slice(0,200),language:field(req.body.language).slice(0,60)},res.locals.file);
+    if(!result) return res.status(422).json({error:'No readable lab material. Paste the code or retry with a clearer file.'});
+    res.json(result);
+  });
+  app.post('/api/lab-viva/evaluate',async(req,res)=>{
+    const {programContext,question,expectedKeyPoints,studentAnswer}=req.body || {};
+    if(!field(programContext)||!field(question)||!field(studentAnswer)||!Array.isArray(expectedKeyPoints)||
+      expectedKeyPoints.length>40||expectedKeyPoints.some(k=>!field(k)||k.length>2000))
+      return res.status(400).json({error:'Provide context, a question, key points and your response.'});
+    const result=await gradeViva({programContext:programContext.slice(0,50000),question:question.slice(0,4000),
+      expectedKeyPoints,studentAnswer:studentAnswer.slice(0,8000)});
+    if(!result) return res.status(503).json({error:'No reliable follow-up grade is available. Please retry.'});
+    res.json(result);
+  });
 
   // --- Bootstrap / Snapshot ---
   app.get('/api/state', (_req, res) => {
@@ -633,6 +712,9 @@ async function startServer() {
       }
     }
     const qdrantCfg = getQdrantConfig();
+    for (const doc of state.documents) {
+      doc.hasPdfFile = fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`));
+    }
     res.json({
       state,
       integrations: {
@@ -749,11 +831,27 @@ async function startServer() {
   });
 
   // --- Flagship Page-Aware RAG & VTU Examination Answer Endpoint ---
-  app.post('/api/ai/ask', async (req, res) => {
+  const chatUpload = multer({ storage: multer.memoryStorage(), limits: {
+    files:3, fileSize:maxFileBytes, fields:12, fieldSize:100000,
+  }}).array('attachedFiles',3);
+  app.post(['/api/ai/ask','/api/ai/paper-questions'], (req,res,next) => {
+    if (!req.is('multipart/form-data')) return next();
+    chatUpload(req,res,err => {
+      if (err) return res.status(400).json({error:'Attach up to 3 supported files of 15 MB each.'});
+      try {
+        for (const field of ['history','marks','currentPdfPage','liveLesson','snipBbox']) {
+          if (req.body[field] !== undefined) req.body[field] = JSON.parse(req.body[field]);
+        }
+        next();
+      } catch { res.status(400).json({error:'Invalid message fields.'}); }
+    });
+  }, async (req, res) => {
     try {
+      if (!req.body || !SAFE_ID_RE.test(req.body.documentId || '') || typeof (req.body.query ?? '') !== 'string')
+        return res.status(400).json({error:'Invalid document or question.'});
       const {
         documentId,
-        query = '',
+        query: prompt = '',
         mode = 'vtu_exam',
         marks,
         currentPdfPage,
@@ -765,17 +863,63 @@ async function startServer() {
         currentPdfPage?: number;
       };
 
-      if (!query.trim()) {
-        return res.status(400).json({ error: 'Enter a question about the textbook.' });
-      }
-
-      const doc = state.documents.find((d) => d.id === documentId) || state.documents[0];
+      const doc = state.documents.find(d => d.id === documentId);
       if (!doc) {
         return res.status(404).json({ error: 'Selected textbook not found.' });
       }
-
-      // Handle conversational greetings, thanks, identity, and help queries cleanly
-      if (isConversationalQuery(query)) {
+      let attachedFiles;
+      const preview = req.path === '/api/ai/paper-questions';
+      const selection = req.body.paperQuestionId;
+      try {
+        attachedFiles = await readStudentFiles(req.body.attachedFiles, Array.isArray(req.files) ? req.files : [], req.body.userScreenshotBase64,
+          maxFileBytes, preview || selection !== undefined);
+      } catch (e) { return res.status(400).json({error:e instanceof Error ? e.message : 'Invalid attachment.'}); }
+      if (preview || selection !== undefined) {
+        const file = attachedFiles[0];
+        if (attachedFiles.length !== 1 || !file.paper) return res.status(400).json({error:'Choose one PDF to find questions.'});
+        if (preview) return res.json(file.paper);
+        const start = file.paper.questions.findIndex(q => q.id === selection);
+        if (start < 0) return res.status(400).json({error:'Question not found. Attach the paper again and check the page.'});
+        const batch = req.body.paperBatch === 'yes';
+        // Preserve equations and figures without giving the provider every paper.
+        const original = await PDFDocument.load(Buffer.from(file.dataBase64!, 'base64'));
+        if (batch) res.type('application/x-ndjson').set('Cache-Control','no-store');
+        let lastPage = 0, dataBase64 = '';
+        try {
+          for (const selected of file.paper.questions.slice(start,start + (batch ? 5 : 1))) {
+            if (res.destroyed) return;
+            if (lastPage !== selected.page) {
+              const single = await PDFDocument.create();
+              const [page] = await single.copyPages(original,[selected.page-1]);
+              single.addPage(page);
+              dataBase64 = await single.saveAsBase64();
+              lastPage = selected.page;
+            }
+            const source = 'Attachment p.' + selected.page + ' · ' + selected.label;
+            const result = await generateUnifiedAnswer({
+              mode, chunks:[], docTitle:'', paperSelection:true,
+              marks:marks === 2 || marks === 5 || marks === 10 ? marks : undefined,
+              query:'Solve only the selected question in the attachment. Answer every part of it. Show the reasoning and check any calculations.',
+              attachedFiles:[{name:file.name, mimeType:file.mimeType, dataBase64,
+                extractedText:source + '\n' + selected.text}],
+            });
+            const reply = {...result, questionId:selected.id, text:source + (result.aiSource === 'local_engine' ? '' : ' · AI study answer') +
+              '\n\n' + cleanCitations(result.text,[]), marks:result.examMarks, citations:[], figures:[], followUps:[]};
+            if (!batch) return res.json(reply);
+            if (res.destroyed) return;
+            res.write(JSON.stringify(reply)+'\n');
+            if (result.aiSource === 'local_engine') break;
+          }
+          return res.end();
+        } catch (error) {
+          if (!batch) throw error;
+          if (!res.destroyed) res.end(JSON.stringify({error:'Could not complete this question. Try resuming.'})+'\n');
+          return;
+        }
+      }
+      const query = prompt?.trim() || (attachedFiles.length ? 'Explain and analyze the attached file(s) clearly.' : '');
+      if (!query) return res.status(400).json({error:'Ask a question or attach a file.'});
+      if (!attachedFiles.length && mode !== 'tutor' && isConversationalQuery(query)) {
         const currentPageObj =
           (currentPdfPage ? doc.pages.find((p) => p.pdfPage === currentPdfPage) : null) ||
           doc.pages[0];
@@ -790,12 +934,8 @@ async function startServer() {
           text: conversational.text,
           citations: [],
           figures: [],
-          resolution: {
-            intent: 'conversational',
-            resolutionSummary: `CampusConnect AI · ${doc.title}`,
-          },
           followUps: conversational.followUps,
-          aiSource: 'campusconnect_assistant',
+          aiSource: 'conversational_guide',
           modelUsed: 'conversational-guide',
           isConversational: true,
           marks: null,
@@ -805,7 +945,37 @@ async function startServer() {
       const validMarks: ExamMarks | undefined =
         marks === 2 || marks === 5 || marks === 10 ? marks : undefined;
 
-      let retrieval = retrieveEvidence(query, doc, currentPdfPage);
+      const context = tutorContext(req.body.history, query);
+      const { history } = context;
+      const box = req.body.snipBbox;
+      if (box !== undefined) {
+        if (!Array.isArray(box) || box.length!==4 || !box.every(n=>Number.isFinite(n) && n>=0 && n<=1000)
+            || box[0]>=box[2] || box[1]>=box[3] || !currentPdfPage || !Number.isInteger(currentPdfPage)
+            || currentPdfPage<1 || currentPdfPage>doc.totalPdfPages || attachedFiles.length!==1 || attachedFiles[0].mimeType!=='image/png')
+          return res.status(400).json({error:'A snip requires one PNG, its PDF page and valid selection bounds.'});
+        const page = doc.pages.find(p=>p.pdfPage===currentPdfPage);
+        const chunks = page ? chunkDocumentPages(doc.id,[page]).filter(c=>!c.text.includes('No embedded text layer')) : [];
+        const result = await generateUnifiedAnswer({mode,history,attachedFiles,marks:validMarks,docTitle:doc.title,
+          query, snipBbox:box, currentPdfPage, chunks, evidenceXml:formatEvidenceBlock(chunks).slice(0,12000)});
+        return res.json({...result,text:cleanCitations(result.text,chunks.length?[currentPdfPage]:[]),
+          marks:result.examMarks, citations:[], figures:[], followUps:[], snipBbox:box,currentPdfPage});
+      }
+      const searchQuery = currentPdfPage && /\b(?:this|current) (?:pdf )?page\b/i.test(query)
+        ? 'PDF page ' + currentPdfPage : context.searchQuery;
+      const compareWithBook = /\b(textbook|this book|current page|this page|my book)\b/i.test(query);
+      function cleanCitations(text:string, pages: number[]) {
+        return text.replace(/\[PDF\s+p(?:age)?\.?\s*(\d+)[^\]\n]*\]/gi, (_, number) =>
+          pages.includes(Number(number)) ? '[PDF p.' + number + ']' : '');
+      }
+      if (attachedFiles.length ? !compareWithBook : mode === 'tutor' && !needsTextbook(searchQuery)) {
+        const result = await generateUnifiedAnswer({
+          mode, query, history, attachedFiles, marks:validMarks, liveLesson: req.body.liveLesson === true,
+          docTitle: doc.title, chunks: [], preferredProvider: req.body.preferredProvider,
+          enableWebSearch: req.body.enableWebSearch,
+        });
+        return res.json({ ...result, text:cleanCitations(result.text,[]), marks: result.examMarks, citations: [], followUps: [], isConversational: mode === 'tutor' });
+      }
+      let retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage);
       let verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
 
       const storedPdfPath = path.join(UPLOADS_DIR, `${doc.id}.pdf`);
@@ -826,7 +996,7 @@ async function startServer() {
           ensureDocumentOcrProcessed(doc.id),
           new Promise<void>((resolve) => setTimeout(resolve, 45000)),
         ]);
-        retrieval = retrieveEvidence(query, doc, currentPdfPage);
+        retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage);
         verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
       }
 
@@ -836,7 +1006,7 @@ async function startServer() {
         retrieval.resolution.intent === 'diagram'
       ) {
         const vectorHits = await searchDocumentVectors({
-          query,
+          query: searchQuery,
           documentId: doc.id,
           limit: 6,
           geminiClient: getGeminiClient(),
@@ -844,6 +1014,7 @@ async function startServer() {
         if (vectorHits.length > 0) {
           const existingChunkIds = new Set(retrieval.chunks.map((c) => c.chunkId));
           for (const hit of vectorHits) {
+            if (hit.chunk.documentId !== doc.id) continue;
             if (!existingChunkIds.has(hit.chunk.chunkId) && retrieval.chunks.length < 8) {
               existingChunkIds.add(hit.chunk.chunkId);
               retrieval.chunks.push(hit.chunk);
@@ -868,20 +1039,30 @@ async function startServer() {
         }
       }
 
-      // Only guard explicit unindexed page-number requests (e.g., "Explain page 999") outside VTU exam mode
-      if (retrieval.resolution.pageNotFound && mode !== 'vtu_exam') {
-        return res.json({
-          text: `Insufficient indexed evidence in "${doc.title}" for your query. ${retrieval.resolution.resolutionSummary} Try asking about indexed pages (${doc.pages.map((p) => `PDF p.${p.pdfPage}${p.printedLabel ? ` / Printed p.${p.printedLabel}` : ''}`).join(', ')}).`,
-          citations: [],
-          figures: [],
-          resolution: retrieval.resolution,
-          followUps: [
-            `Explain page ${doc.pages[0]?.pdfPage ?? 1}`,
-            'Predict VTU exam questions (2, 5 & 10 marks)',
-          ],
-          aiSource: 'local_engine',
-          modelUsed: 'local-rule-engine',
-        });
+      // A missing or unreadable page is never a request for an alternative page.
+      const { requestedRange, requestedPdfPage, requestedPrintedPage, pageNotFound } = retrieval.resolution;
+      const requested = requestedPdfPage ?? (requestedPrintedPage != null
+        ? retrieval.chunks[0]?.pdfPage : undefined);
+      const bounds = requestedRange || (requested != null ? [requested,requested] : undefined);
+      let unavailable = pageNotFound ? retrieval.resolution.resolutionSummary : '';
+      if (bounds && !unavailable) {
+        const indexed = new Map(doc.pages.map(p => [p.pdfPage,p]));
+        for (let n = bounds[0]; n <= bounds[1]; n++) {
+          const p = indexed.get(n);
+          if (!p || p.pageType === 'blank' || p.passages.every(x =>
+            !x.text.trim() || /No embedded text layer|Blank or divider page/i.test(x.text))) {
+            unavailable = 'PDF p.' + n + ' is missing, blank or awaiting OCR.';
+            break;
+          }
+        }
+      }
+      if (unavailable) {
+        if (attachedFiles.length) {
+          const result = await generateUnifiedAnswer({mode, query, history, attachedFiles, marks:validMarks,
+            docTitle:doc.title, chunks:[], liveLesson:req.body.liveLesson === true});
+          return res.json({...result, text:cleanCitations(result.text,[]), aiNotice:unavailable, citations:[], followUps:[]});
+        }
+        return res.json({text:unavailable, citations:[], figures:[], followUps:[]});
       }
 
       // Purge any legacy unverified/non-diagram figures before retrieval
@@ -960,105 +1141,18 @@ async function startServer() {
         newlyExtractedCount,
       });
 
-      let activeDocForAnswer = doc;
-      let crossDocNote: string | null = null;
-
-      // Cross-textbook fallback: if the user asked for a diagram/topic while viewing a different PDF
-      // and the active PDF had no matching figures (and weak/empty chunks), check other uploaded PDFs.
-      if (
-        wantsVisualDiagram &&
-        verifiedFigures.length === 0 &&
-        !retrieval.resolution.requestedPdfPage
-      ) {
-        const queryWords = query
-          .toLowerCase()
-          .replace(/[^a-z0-9\s-]/g, ' ')
-          .split(/\s+/)
-          .filter((w) => w.length >= 3 && !['the', 'and', 'for', 'with', 'from', 'diagram', 'illustrate', 'explain', 'draw', 'show'].includes(w));
-        const activeChunkText = retrieval.chunks.map((c) => `${c.heading} ${c.text}`).join(' ').toLowerCase();
-        const activeHits = queryWords.filter((w) => activeChunkText.includes(w)).length;
-
-        const otherDocs = state.documents.filter(
-          (d) =>
-            d.id !== doc.id &&
-            fs.existsSync(path.join(UPLOADS_DIR, `${d.id}.pdf`)) &&
-            (d.subjectCode === doc.subjectCode || activeHits < Math.min(2, queryWords.length))
-        );
-
-        for (const altDoc of otherDocs) {
-          const altRet = retrieveEvidence(query, altDoc, undefined);
-          const altText = altRet.chunks.map((c) => `${c.heading} ${c.text}`).join(' ').toLowerCase();
-          const altHits = queryWords.filter((w) => altText.includes(w)).length;
-          if (altRet.chunks.length === 0 || (altHits <= activeHits && activeHits >= 2)) continue;
-
-          const altPdfPath = path.join(UPLOADS_DIR, `${altDoc.id}.pdf`);
-          const altUnproc = findUnprocessedDiagramPagesForQuery(query, altDoc, altRet.chunks, 4);
-          if (altUnproc.length === 0) {
-            const altSeen = new Set(altDoc.visuallyProcessedPages || []);
-            for (const c of altRet.chunks.slice(0, 3)) {
-              if (!altSeen.has(c.pdfPage) && !altUnproc.includes(c.pdfPage)) {
-                altUnproc.push(c.pdfPage);
-              }
-            }
-          }
-          if (altUnproc.length > 0) {
-            try {
-              const altBuf = fs.readFileSync(altPdfPath);
-              const altOnDemand = await extractFiguresForDocumentPages({
-                docId: altDoc.id,
-                pdfPath: altPdfPath,
-                pdfBuffer: altBuf,
-                pages: altDoc.pages,
-                targetPages: altUnproc,
-                geminiClient: getGeminiClient(),
-                geminiModel: state.settings.generationModel || 'gemini-4-hydrogen',
-              });
-              const altMap = new Map(
-                sanitizeDocumentFigures(altDoc.figures, altDoc.id).map((f) => [f.id, f])
-              );
-              for (const f of altOnDemand.figures) altMap.set(f.id, f);
-              altDoc.figures = Array.from(altMap.values()).sort(
-                (a, b) => a.pdfPage - b.pdfPage || a.id.localeCompare(b.id)
-              );
-              altDoc.visuallyProcessedPages = Array.from(
-                new Set([...(altDoc.visuallyProcessedPages || []), ...altOnDemand.processedPages])
-              ).sort((a, b) => a - b);
-              attachExtractedFiguresToPages(altDoc.pages, altOnDemand.figures);
-              persistState();
-            } catch {
-              // Non-fatal
-            }
-          }
-
-          const altVerified = await retrieveAndVerifyFigures({
-            query,
-            doc: altDoc,
-            retrievedChunks: altRet.chunks,
-            geminiClient: isOllamaPreferred ? null : getGeminiClient(),
-          });
-          if (altVerified.verifiedFigures.length > 0) {
-            verifiedFigures = altVerified.verifiedFigures;
-            diagnostics = altVerified.diagnostics;
-            retrieval = altRet;
-            verifiedCitations = verifyCitations(altRet.citations, altRet.chunks);
-            activeDocForAnswer = altDoc;
-            crossDocNote = `Matched diagram & evidence from uploaded textbook "${altDoc.title}"`;
-            break;
-          }
-        }
-      }
 
       const evidenceXml =
         retrieval.chunks.length > 0 ? formatEvidenceBlock(retrieval.chunks) : '';
       const preGenerationResolution =
-        crossDocNote
-          ? crossDocNote
-          : retrieval.chunks.length > 0
+        retrieval.chunks.length > 0
             ? retrieval.resolution.resolutionSummary
             : `Searched full PDF ("${doc.title}"); supplemented with standard VTU academic knowledge`;
 
       const aiResult = await generateUnifiedAnswer({
-        docTitle: activeDocForAnswer.title,
+        liveLesson: req.body.liveLesson === true,
+        history,
+        docTitle: doc.title,
         query,
         mode,
         marks: validMarks,
@@ -1069,11 +1163,11 @@ async function startServer() {
         currentPdfPage: retrieval.resolution.requestedPdfPage || currentPdfPage,
         enableWebSearch: (req.body as any).enableWebSearch,
         preferredProvider: (req.body as any).preferredProvider,
-        userScreenshotBase64: (req.body as any).userScreenshotBase64,
+        attachedFiles,
       });
 
       // Normalize answer text so all textbook figure tokens are isolated on clean dedicated lines
-      aiResult.text = normalizeTextbookFigureTokens(aiResult.text);
+      aiResult.text = normalizeTextbookFigureTokens(cleanCitations(aiResult.text, verifiedCitations.map(c => c.pdfPage)));
 
       // Extract all figure tokens referenced in the generated answer
       const embeddedTokens = Array.from(
@@ -1123,7 +1217,9 @@ async function startServer() {
       const resolutionSummary = `${preGenerationResolution}${figureSummaryNote}`;
 
       const firstChunk = retrieval.chunks[0];
-      const followUps = aiResult.isVtuExamAnswer
+      const followUps = mode === 'tutor' && !aiResult.isVtuExamAnswer && !aiResult.isVtuExam
+        ? ['Can you explain that more simply?', 'Give me a real-world example', 'How does that work?']
+        : aiResult.isVtuExamAnswer
         ? [
             `Write a 2-mark concise revision version of this topic`,
             `Write a 5-mark exam answer comparing related protocols or methods`,
@@ -1166,14 +1262,56 @@ async function startServer() {
         webCitations: aiResult.webCitations,
       });
     } catch (error: unknown) {
-      const msg = error instanceof Error ? error.message : 'AI request failed';
-      console.error('RAG ask error:', error);
-      return res.status(502).json({ error: `CampusConnect AI error: ${msg}` });
+      console.error('Reader answer failed', error instanceof Error ? error.name : 'Unknown error');
+      return res.status(502).json({error:'Could not generate an answer. Try again or shorten your request.'});
     }
   });
 
   // --- Serve Extracted Original Textbook Figure Images & Rendered Page Previews ---
-  const SAFE_ID_RE = /^[a-zA-Z0-9._-]+$/;
+  // Express sendFile supports HEAD, byte ranges, If-Range and 416 responses.
+  app.get('/api/documents/:docId/pdf', (req, res) => {
+    const id = req.params.docId;
+    if (!SAFE_ID_RE.test(id)) return res.status(400).json({error:'Invalid document ID.'});
+    const file = path.resolve(UPLOADS_DIR, id + '.pdf');
+    if (!file.startsWith(path.resolve(UPLOADS_DIR) + path.sep)) return res.sendStatus(400);
+    if (!state.documents.some(d => d.id === id) || !fs.lstatSync(file,{throwIfNoEntry:false})?.isFile())
+      return res.status(404).json({error:'Original PDF is not stored.'});
+    res.set({'Content-Type':'application/pdf', 'Content-Disposition':'inline', 'Accept-Ranges':'bytes',
+      'Cache-Control':'private, no-cache', 'X-Content-Type-Options':'nosniff'});
+    return res.sendFile(file,{acceptRanges:true,cacheControl:false});
+  });
+
+  app.post(['/api/documents/:id/summary','/api/documents/:id/quiz'], async (req,res) => {
+    if (!SAFE_ID_RE.test(req.params.id)) return res.sendStatus(400);
+    const doc = state.documents.find(d => d.id === req.params.id);
+    if (!doc) return res.status(404).json({error:'Document not found.'});
+    const quiz = req.path.endsWith('/quiz');
+    const {mode, topic, pageRange, pdfPage, count} = req.body || {};
+    const invalid = (notice:string) => res.status(400).json({notice, questions:[], summaryBullets:[], citedPages:[]});
+    if (!quiz && !['page','topic','full'].includes(mode)) return invalid('Choose full, topic or page.');
+    if (!quiz && mode === 'topic' && (typeof topic !== 'string' || !topic.trim() || topic.length > 240))
+      return invalid('Enter a topic up to 240 characters.');
+    if (count != null && (!Number.isInteger(count) || count < 1 || count > 10)) return invalid('Choose 1–10 questions.');
+    let pdfPageStart, pdfPageEnd;
+    if (quiz || mode === 'page') {
+      const range = typeof pageRange === 'string' ? pageRange : Number.isInteger(pdfPage) ? String(pdfPage) : '';
+      const match = /^\s*(\d+)(?:\s*[-–]\s*(\d+))?\s*$/.exec(range);
+      if (!match) return invalid('Enter a PDF page or range, for example 55 or 55-57.');
+      pdfPageStart = Number(match[1]);
+      pdfPageEnd = Number(match[2] || match[1]);
+      if (pdfPageStart < 1 || pdfPageEnd < pdfPageStart || pdfPageEnd > doc.totalPdfPages)
+        return invalid('Enter an ascending PDF page range within 1–' + doc.totalPdfPages + '.');
+    }
+    const input = {
+      documentId:doc.id, docTitle:doc.title, totalPdfPages:doc.totalPdfPages, pdfPageStart, pdfPageEnd,
+      geminiClient:getGeminiClient(), pages:doc.pages.map(p => ({
+        pdfPage:p.pdfPage, heading:p.section || p.chapter, pageType:p.pageType,
+        text:p.passages.flatMap(x => [x.text, x.tableRows?.flat().join(' '), x.diagramCaption]).filter(Boolean).join('\n'),
+      })),
+    };
+    return res.json(quiz ? await generatePageTargetedQuiz({...input, questionCount:count})
+      : await generateScopedSummary({...input,mode, topic:mode === 'topic' ? topic : undefined}));
+  });
 
   app.get('/api/documents/:docId/figures/:fileName', (req, res) => {
     const docId = String(req.params.docId || '');
@@ -1222,7 +1360,8 @@ async function startServer() {
   app.post('/api/ai/quiz', async (req, res) => {
     try {
       const { documentId } = req.body as { documentId: string };
-      const doc = state.documents.find((d) => d.id === documentId) || state.documents[0];
+      const doc = state.documents.find((d) => d.id === documentId);
+      if (!doc) return res.status(404).json({error:'Document not found.'});
       const chunks = doc.pages.flatMap((p) =>
         p.passages.map((ps) => ({
           pdfPage: p.pdfPage,
@@ -1541,6 +1680,7 @@ async function startServer() {
       edition: `PDF · ${extracted.totalPages} page${extracted.totalPages === 1 ? '' : 's'} · v1`,
       category: params.category,
       fileType: 'pdf',
+      hasPdfFile: fs.existsSync(storedPdfPath),
       originalFileName: params.fileName,
       contentHash: sha256,
       fileSizeLabel: formatFileSize(params.fileSize),
@@ -3027,6 +3167,7 @@ async function startServer() {
         viewerId: viewer?.id,
         viewerRole: viewer?.role,
         preferredTextbookId,
+        excludedSourceIds: Array.isArray(body.excludedSourceIds) ? body.excludedSourceIds.filter((id:unknown)=>typeof id==='string') : [],
         campusDocuments: state.documents,
         userRolesById: getUserRolesById(),
         geminiClient: getGeminiClient(),
@@ -3920,8 +4061,9 @@ async function startServer() {
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`CampusConnect 2.0 server listening on http://0.0.0.0:${PORT}`);
+  const host = process.env.NODE_ENV==='production' ? '0.0.0.0' : '127.0.0.1';
+  app.listen(PORT, host, () => {
+    console.log(`CampusConnect server listening on ${host}:${PORT}`);
     // Automatically keep VTU Circle / VTU Sync catalog updated if empty or >24h stale
     startAutoCatalogRefreshScheduler();
     // Resume background OCR and full diagram extraction for uploaded PDFs

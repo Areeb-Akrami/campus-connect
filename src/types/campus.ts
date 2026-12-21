@@ -170,6 +170,7 @@ export interface StudyPackQuizQuestion {
 }
 
 export interface DocumentStudyPack {
+  notice?: string;
   generatedAt: string;
   modelUsed: string;
   summaryBullets: string[];
@@ -190,6 +191,7 @@ export interface AcademicDocument {
   edition: string;
   category: 'textbook' | 'lecture_notes' | 'presentation' | 'reference';
   fileType: 'pdf';
+  hasPdfFile?: boolean;
   originalFileName?: string;
   contentHash: string;
   fileSizeLabel: string;
@@ -211,6 +213,7 @@ export interface AcademicDocument {
 export type ExamMarks = 2 | 5 | 10;
 
 export type AnswerMode =
+  | 'tutor'
   | 'vtu_exam'
   | 'beginner'
   | 'detailed'
@@ -243,7 +246,16 @@ export interface RagQueryResolution {
   resolutionSummary: string;
 }
 
+export interface PdfHighlight {
+  pdfPage: number;
+  bbox?: [number,number,number,number];
+  querySnippet?: string;
+  heading?: string;
+  label?: string;
+}
+
 export interface ChatMessage {
+  attachments?: Array<{ name: string; mimeType: string; sizeBytes: number }>;
   id: string;
   role: 'user' | 'assistant';
   text: string;

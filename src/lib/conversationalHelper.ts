@@ -1,43 +1,53 @@
-/**
- * Conversational and Greeting Handler for CampusConnect AI.
- * Handles casual greetings, gratitude, bot identity, wellbeing ("how are you"), and help queries
- * so users aren't served a rigid 10-mark VTU exam template when they converse casually.
- */
+export function tutorContext(input: unknown, question: string) {
+  const history: { question: string; answer: string }[] = [];
+  if (Array.isArray(input)) {
+    for (const turn of input.slice(-8)) {
+      if (typeof turn?.question !== 'string' || typeof turn.answer !== 'string') continue;
+      history.push({ question: turn.question.slice(0, 400), answer: turn.answer.slice(0, 1000) });
+    }
+  }
+
+  // Carry the topic through successive short follow-ups without changing the actual question.
+  const refersBack = (q: string) =>
+    !/\bpage\s*\d+/i.test(q) &&
+    (/\b(it|its|that|this|those|these|they|them|their|again|simpler|simplify|more simply|elaborate)\b/i.test(q) ||
+      /^(why|how|tell me more|go on|continue|(?:give me |show me )?(?:an? |another )?(?:real.world |worked )?examples?)[?.! ]*$/i.test(q));
+  const topic = refersBack(question) && history.slice().reverse().find(turn => !refersBack(turn.question) && !isConversationalQuery(turn.question));
+  return { history, searchQuery: topic ? `${topic.question} ${question}` : question };
+}
+
+// Ordinary conversation doesn't need OCR, figure extraction or a textbook lookup.
+export function needsTextbook(query: string) {
+  return /\b(?:pages?|text\s?book|pdf|chapter|syllabus|passage|module|diagram|figure|flowchart|vtu|marks?|question paper|my notes|this book|the book|the document|this section|this paragraph|this table|the graph|this graph|draw a graph|sketch)\b|\bp\.\s*\d+|\bpage\d+/i.test(query);
+}
+
+// Match the entire utterance so "Hi, explain indexing" still reaches the textbook.
+function casualReply(query: string): string | undefined {
+  const q = query.toLowerCase().replace(/[’']/g, '').replace(/[!?.,;:~—–-]+/g, ' ')
+    .replace(/\s+/g, ' ').trim();
+  const greeting = /^(?:hi+|hello+|hey+|hiya|howdy|hola|greetings|namaste|good (?:morning|afternoon|evening|day)|yo|sup|wassup|whats up)\b/;
+  const addressed = /^(?:there|bro|sir|maam|madam|miss|teacher|tutor|buddy|ai|bot|campusconnect|team|friend)\b/;
+  const rest = q.replace(greeting, '').trim().replace(addressed, '').trim()
+    .replace(/ (?:bro|sir|maam|madam|teacher|buddy|friend|ai)$/, '');
+  if (!rest && greeting.test(q)) return "Hi! What would you like to work on today?";
+  if (/^how (?:(?:are|r) (?:you|u|ya)(?: doing)?|is it going|do you do|goes it)(?: today)?$|^hows it going(?: today)?$/.test(rest))
+    return "I'm doing well, thanks for asking! How are you?";
+  if (/^(?:can you hear me|are you there|is this working)$/.test(rest))
+    return "I'm here! I got your question. Go ahead.";
+  if (/^(?:im |i am )?(?:fine|good|doing well|doing great)(?: thanks| thank you)?$/.test(rest))
+    return "Glad to hear it! What would you like to study?";
+  if (/^(?:thanks|thank you|thank u|thx|ty)(?: so much| a lot)?$/.test(rest))
+    return "You're welcome!";
+  if (/^(?:great|awesome|cool|ok|okay|k|nice|perfect|got it|understood|good job|well done)$/.test(rest))
+    return "Great. What would you like to cover next?";
+  if (/^(?:who (?:are you|made you|created you)|what is your name|whats your name|what can you do|what do you do|tell me about yourself|how can you help(?: me)?|how to use(?: this)?|help(?: me)?|what is this app|are you (?:an? ai|real|a bot))$/.test(rest))
+    return "I'm your Campus Connect AI tutor. I can explain a topic, walk through a page, or help you practice for an exam. Where should we start?";
+  if (/^(?:bye|goodbye|cya|see you|good night|exit|quit|see ya)$/.test(rest))
+    return "Bye! See you next time.";
+}
 
 export function isConversationalQuery(query: string): boolean {
-  const q = String(query || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[!?.,;:~]+$/, '')
-    .trim();
-
-  if (!q) return false;
-
-  // Wellbeing queries (e.g. "how are you", "how are u", "how r u", "how is it going", "how's it going", "how do you do")
-  const wellbeingPattern =
-    /^(how\s+(are\s+(you|u|ya)|r\s+u|is\s+it\s+going|are\s+you\s+doing|do\s+you\s+do|goes\s+it)|how's\s+it\s+going|hows\s+it\s+going)(\s+(today|bro|buddy|friend|ai))?$/i;
-  if (wellbeingPattern.test(q)) return true;
-
-  // Exact or addressed greetings (e.g. "hi", "hello", "hey there", "hi bro", "good morning", "yo")
-  const greetingPattern =
-    /^(hi|hello|hey|hiya|howdy|hola|greetings|namaste|good\s+(morning|afternoon|evening|day)|yo|sup|wassup|whats\s+up|what's\s+up)(\s+(there|bro|sir|buddy|ai|bot|campusconnect|team|friend))?$/i;
-  if (greetingPattern.test(q)) return true;
-
-  // Gratitude / Affirmation (e.g. "thanks", "thank you", "great", "ok", "cool")
-  const gratitudePattern =
-    /^(thanks|thank\s+you|thank\s+u|thx|ty|great|awesome|cool|ok|okay|k|nice|perfect|got\s+it|understood|good\s+job|well\s+done)$/i;
-  if (gratitudePattern.test(q)) return true;
-
-  // Identity / Capabilities / Help (e.g. "who are you", "what can you do", "help", "who made you")
-  const identityPattern =
-    /^(who\s+(are\s+you|made\s+you|created\s+you)|what\s+is\s+your\s+name|what\s+can\s+you\s+do|what\s+do\s+you\s+do|tell\s+me\s+about\s+yourself|how\s+can\s+you\s+help(\s+me)?|how\s+to\s+use(\s+this)?|help(\s*me)?|what\s+is\s+this(\s+app)?|are\s+you\s+(an?\s+ai|real|a\s+bot))$/i;
-  if (identityPattern.test(q)) return true;
-
-  // Farewells (e.g. "bye", "goodbye", "see you")
-  const farewellPattern = /^(bye|goodbye|cya|see\s+you|good\s+night|exit|quit|see\s+ya)$/i;
-  if (farewellPattern.test(q)) return true;
-
-  return false;
+  return casualReply(query) !== undefined;
 }
 
 export interface ConversationalResponseParams {
@@ -47,119 +57,6 @@ export interface ConversationalResponseParams {
   chapter?: string;
 }
 
-export function generateConversationalResponse(params: {
-  query: string;
-  docTitle: string;
-  currentPage?: number;
-  chapter?: string;
-}): {
-  text: string;
-  followUps: string[];
-} {
-  const q = String(params.query || '')
-    .trim()
-    .toLowerCase()
-    .replace(/[!?.,;:~]+$/, '')
-    .trim();
-
-  const pageNum = params.currentPage || 1;
-  const chapterStr = params.chapter ? ` (${params.chapter})` : '';
-
-  // 1. Wellbeing ("how are you")
-  if (
-    /^(how\s+(are\s+(you|u|ya)|r\s+u|is\s+it\s+going|are\s+you\s+doing|do\s+you\s+do|goes\s+it)|how's\s+it\s+going|hows\s+it\s+going)/i.test(
-      q
-    )
-  ) {
-    return {
-      text: [
-        `I'm doing great, thank you for asking! 😊 Ready and energized to help you study **"${params.docTitle}"**.`,
-        '',
-        `You're currently on **PDF Page ${pageNum}**${chapterStr}. Here is what I can do for you right now:`,
-        `- 🎯 **VTU Exam Answers:** Ask for a **2, 5, or 10-Mark** structured exam answer complete with neat diagrams, principles, and comparison tables.`,
-        `- 📊 **Original Textbook Diagrams:** Ask about technical figures (e.g. twisted-pair cables, network topologies, OSI model) to inspect original book diagrams.`,
-        `- 📖 **Page Breakdown:** Ask *"Explain PDF page ${pageNum}"* to get a detailed breakdown of the active page.`,
-        `- 🌐 **Online Research:** Ask to compare with IEEE / RFC standards or search recent online documentation.`,
-        '',
-        `What topic would you like to prepare today?`,
-      ].join('\n'),
-      followUps: [
-        `Explain page ${pageNum}`,
-        'Explain twisted-pair cable with diagram (10 Marks)',
-        'Explain Network Topologies (10 Marks)',
-      ],
-    };
-  }
-
-  // 2. Gratitude / Affirmation
-  if (
-    /^(thanks|thank\s+you|thank\s+u|thx|ty|great|awesome|cool|ok|okay|k|nice|perfect|got\s+it|understood|good\s+job|well\s+done)$/i.test(
-      q
-    )
-  ) {
-    return {
-      text: `You're very welcome! 😊 Feel free to ask about any concept, equation, or diagram from **${params.docTitle}** whenever you're ready.`,
-      followUps: [
-        `Explain page ${pageNum}`,
-        'Predict 5-mark VTU questions',
-        'Summarize this chapter',
-      ],
-    };
-  }
-
-  // 3. Identity / Help / Capabilities
-  if (
-    /^(who\s+(are\s+you|made\s+you|created\s+you)|what\s+is\s+your\s+name|what\s+can\s+you\s+do|what\s+do\s+you\s+do|tell\s+me\s+about\s+yourself|how\s+can\s+you\s+help|how\s+to\s+use|help|what\s+is\s+this|are\s+you)/i.test(
-      q
-    )
-  ) {
-    return {
-      text: [
-        `👋 I am **CampusConnect Superintelligence AI**, your academic study companion and VTU exam tutor for **${params.docTitle}**.`,
-        '',
-        `### How I can help you:`,
-        `- **🎓 VTU Exam Notes:** Ask me to write a **2, 5, or 10-mark** answer for any syllabus topic, formatted exactly to VTU evaluation schemes with headings, principles, and exam tips.`,
-        `- **📊 Authentic Textbook Diagrams:** I extract and retrieve high-resolution original textbook diagrams directly from your book (no redrawn AI approximations).`,
-        `- **📖 Page-Aware Walkthroughs:** Ask me to *"Explain PDF page ${pageNum}"* or *"Summarize the current page"*.`,
-        `- **⚡ Dual AI Engine (Local + Online):** Powered by local Ollama vision and reasoning models on your machine with seamless cloud failover and live online web search capabilities.`,
-        `- **📝 Question Prediction:** Predict high-frequency VTU examination questions by chapter and module.`,
-        '',
-        `Pick a prompt below or type any question to begin!`,
-      ].join('\n'),
-      followUps: [
-        `Explain page ${pageNum}${chapterStr}`,
-        'Explain the OSI 7-Layer Reference Model with diagram',
-        'Predict important VTU questions (2, 5 & 10 marks)',
-      ],
-    };
-  }
-
-  // 4. Farewells
-  if (/^(bye|goodbye|cya|see\s+you|good\s+night|exit|quit|see\s+ya)$/i.test(q)) {
-    return {
-      text: `Goodbye! Best of luck with your studies and preparation! 🚀 Return anytime you need help revising.`,
-      followUps: [`Explain page ${pageNum}`, 'Predict important exam questions'],
-    };
-  }
-
-  // 5. Default: Greeting (e.g. "hi", "hello", "hey")
-  return {
-    text: [
-      `Hello! 👋 I'm **CampusConnect AI**, your study companion for **"${params.docTitle}"**.`,
-      '',
-      `You are currently viewing **PDF Page ${pageNum}**${chapterStr}.`,
-      '',
-      `What would you like to explore? You can:`,
-      `- Ask any concept or syllabus question (e.g. *"Explain twisted-pair cable"* or *"Explain Network Topologies"*).`,
-      `- Request a **2, 5, or 10-Mark** exam-ready answer with verified textbook diagrams.`,
-      `- Ask *"Explain this page"* to break down the active textbook page.`,
-      '',
-      `How can I help you today?`,
-    ].join('\n'),
-    followUps: [
-      'Explain twisted-pair cable with diagram (10 Marks)',
-      'Explain Network Topologies with diagrams (10 Marks)',
-      `Explain page ${pageNum}`,
-    ],
-  };
+export function generateConversationalResponse({ query }: ConversationalResponseParams) {
+  return { text: casualReply(query) ?? "What would you like to study?", followUps: [] as string[] };
 }

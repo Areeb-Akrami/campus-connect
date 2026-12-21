@@ -1672,7 +1672,8 @@ export function buildStructuredTextbookVtuSections(params: {
   const { decomposed, selectedSections } = bundle;
   if (selectedSections.length === 0) return [];
 
-  if (decomposed.asksForComparison && selectedSections.length >= 2) {
+  if (decomposed.asksForComparison && selectedSections.length >= 2 &&
+      /\bguided\b/i.test(decomposed.normalizedQuery) && /\bunguided\b/i.test(decomposed.normalizedQuery)) {
     return buildComparisonTextbookVtuSections({
       bundle,
       targetMarks,
@@ -1726,6 +1727,28 @@ export function buildStructuredTextbookVtuSections(params: {
     const blocks = parseSectionIntoStructuredBlocks(unit);
     const topicTitle = unit.heading.replace(/^\d+(?:\.\d+)*\s+/, '').trim();
     const pageTag = formatUnitPageTag(unit);
+
+    // Field lists often continue on the next page. Preserve every labelled
+    // definition instead of taking the first few sentences of the list.
+    if (/\b(fields?|headers?|packet format)\b/i.test(decomposed.normalizedQuery)) {
+      const bullets: SubjectChatAnswerSection['bullets'] = [];
+      for (const span of unit.pageSpans) {
+        const page = unit.resource.pages.find(p=>p.pdfPage===span.pdfPage)?.text || span.text;
+        const items = page.split(/(?:^|\n)\s*[❑•▪]\s*/).slice(1);
+        for (const item of items) {
+          const match = item.split(/\n(?:Figure|Table|\d+\.\d+)\s/i)[0].trim()
+            .replace(/-\s*\n/g,'').replace(/\s+/g,' ').match(/^([A-Za-z][\w /()-]{1,52}?)\s*[.:]\s+(.+)$/);
+          if (!match || !/\bfield\b/i.test(match[2]) || match[2].length>700 || !unit.fullText.includes(match[1].trim())) continue;
+          if (/header/i.test(decomposed.normalizedQuery) && /^payload$/i.test(match[1])) continue;
+          bullets.push({lead:match[1].trim(),text:match[2]});
+        }
+      }
+      if (bullets.length >= 3) {
+        sections.push({id:'sec-fields-'+sectionNum,kind:'textbook_definition',
+          heading:String(sectionNum++)+'. '+topicTitle+' — Field descriptions',sourceTag:pageTag,bullets});
+        continue;
+      }
+    }
 
     if (blocks.length === 0) {
       const fallbackText = selectCleanSentences([unit.fullText], isQuickRevision ? 3 : 6, 680);
@@ -1789,7 +1812,7 @@ export function buildStructuredTextbookVtuSections(params: {
       sections.push({
         id: `sec-tb-construction-${sectionNum}`,
         kind: parentMatches.length === 0 ? 'textbook_definition' : 'textbook_construction',
-        heading: `${sectionNum++}. ${topicTitle} — Construction & Working Principle`,
+        heading: String(sectionNum++)+'. '+topicTitle,
         sourceTag: pageTag,
         marksAllocation: isQuickRevision ? 'Core Concept' : undefined,
         bullets: overviewBullets,
@@ -1912,22 +1935,6 @@ export function buildStructuredTextbookVtuSections(params: {
     }
   }
 
-  // 3. Concise Conclusion (for 6+ mark full answers; omitted in Quick Revision to keep revision tight)
-  if (!isQuickRevision && targetMarks >= 6 && sections.length >= 2) {
-    const primaryUnit = orderedPrimary[0].unit;
-    const topicTitle = primaryUnit.heading.replace(/^\d+(?:\.\d+)*\s+/, '').trim();
-    const conclusionSummary =
-      parentMatches.length > 0
-        ? `${parentMatches[0].unit.heading.replace(/^\d+(?:\.\d+)*\s+/, '').trim()} provides a bounded physical path for signal transmission, and ${topicTitle} remains widely deployed because its physical design balances noise immunity, installation cost, and practical bandwidth across voice and data networks.`
-        : `${topicTitle} is an essential physical-layer transmission medium whose structural design, connector standards, attenuation behavior, and application trade-offs directly determine its suitability in modern computer networks.`;
-
-    sections.push({
-      id: `sec-tb-conclusion-${sectionNum}`,
-      kind: 'textbook_conclusion',
-      heading: `${sectionNum++}. Conclusion`,
-      bullets: [{ text: conclusionSummary }],
-    });
-  }
 
   return sections;
 }

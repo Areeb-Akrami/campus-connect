@@ -24,7 +24,8 @@ export const DEFAULT_GROQ_MODEL = 'qwen/qwen3.8-27b';
 
 export type AiProviderSource = 'gemini' | 'groq' | 'local_engine';
 
-const MODE_INSTRUCTIONS: Record<AnswerMode, string> = {
+export const MODE_INSTRUCTIONS: Record<AnswerMode, string> = {
+  tutor: 'Explain the idea directly in conversational language with a concrete example.',
   vtu_exam:
     'Generate a complete, publication-grade VTU university examination answer with a main heading, introduction, neat labelled diagram + explanation, numbered point-wise technical explanation, comparison table (when applicable), real-world examples, advantages/disadvantages (when applicable), short conclusion, and an Important Exam Tip scaled precisely to the requested marks (2, 5, or 10).',
   beginner:
@@ -456,6 +457,16 @@ export function synthesizeLocalAnswer(params: {
   const resolvedMarks = extractExamMarks(query, params.examMarks);
   const isVtuAnswer = params.isVtuExamAnswer ?? isVtuExamAnswerRequest(query, mode, resolvedMarks);
   const isVtu = isVtuAnswer ? false : (params.isVtuExam ?? isVtuExamPredictionRequest(query, mode));
+
+  if (mode === 'tutor' && !isVtuAnswer && !isVtu) {
+    const source = chunks[0];
+    if (!source) return "I couldn't find a matching passage. Can you give me a page number or a key term?";
+    const points = extractKeySentences(source.text, 2);
+    return [
+      `Here's what I found under **${source.heading}**. ${points.join(' ')} ${formatChunkCitation(source)}`,
+      figures[0] ? `[[TEXTBOOK_FIGURE:${figures[0].id}]]` : '',
+    ].filter(Boolean).join('\n\n');
+  }
 
   if (isVtuAnswer) {
     const marks: ExamMarks = resolvedMarks ?? 10;

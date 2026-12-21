@@ -1,38 +1,35 @@
-import React, { useEffect, useMemo, useRef, useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
+import type { PaperIndex, PaperQuestion } from '../lib/paperQuestions';
+import { readPaperAnswers, wantsAllAnswers } from '../lib/paperBatch';
 import { useNavigate, useParams, useSearchParams } from 'react-router-dom';
 import {
   ArrowLeft,
   Bookmark,
   BookMarked,
   BookOpen,
-  CheckCircle2,
-  ChevronLeft,
-  ChevronRight,
   Copy,
+  Download,
   FileUp,
-  HelpCircle,
-  List,
-  Loader2,
   Mic,
   MicOff,
   Moon,
-  RefreshCw,
-  Search,
   Send,
-  Sparkles,
   Sun,
   Volume2,
-  ZoomIn,
-  ZoomOut,
   Globe,
   Image as ImageIcon,
   X,
 } from 'lucide-react';
 import { useCampus } from '../context/CampusContext';
-import type { AnswerMode, ChatMessage, DocumentStudyPack, ExamMarks, RagCitation } from '../types/campus';
-import { isConversationalQuery } from '../lib/conversationalHelper';
+import type { AcademicDocument, AnswerMode, ChatMessage, ExamMarks, RagCitation } from '../types/campus';
+import { TextbookCanvas } from './TextbookCanvas';
+import type { PdfHighlight } from '../types/campus';
+import { ReaderStudyPack } from './ReaderStudyPack';
+import { sanitizePdfFilename } from '../lib/pdfDownloadHelper';
 import { ExamAnswerRenderer } from './ExamAnswerRenderer';
 import { PdfUploadModal } from './PdfUploadModal';
+import { useTutorVoice } from './useTutorVoice';
+import { TutorAvatar } from './TutorAvatar';
 
 const ANSWER_MODES: Array<{ id: AnswerMode; label: string }> = [
   { id: 'vtu_exam', label: 'VTU Exam Answer' },
@@ -47,95 +44,197 @@ const ANSWER_MODES: Array<{ id: AnswerMode; label: string }> = [
 
 const EXAM_MARKS_OPTIONS: ExamMarks[] = [2, 5, 10];
 
+function ImageChip({ file }: {file: File}) {
+  const [url, setUrl] = useState('');
+  useEffect(() => {
+    const src = URL.createObjectURL(file);
+    setUrl(src);
+    return () => URL.revokeObjectURL(src);
+  }, [file]);
+  return url ? <img src={url} alt="" className="h-8 w-8 rounded object-cover" /> : null;
+}
+
 export const AiTextbookReader: React.FC = () => {
   const { docId } = useParams();
+  const { state } = useCampus();
+  const doc = docId
+    ? state.documents.find(d => d.id === docId)
+    : state.documents.find(d => d.hasPdfFile) || state.documents[0];
+  if (!doc) return <p className="p-6">Textbook unavailable. <a href="/student">Return to portal</a></p>;
+  return <Reader key={doc.id} activeDoc={doc} />;
+};
+
+function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
   const [searchParams] = useSearchParams();
   const navigate = useNavigate();
   const { state, currentUser, theme, toggleTheme, refreshState, showToast } = useCampus();
-
-  const activeDoc = useMemo(() => {
-    return state.documents.find((d) => d.id === docId) || state.documents[0];
-  }, [state.documents, docId]);
-
   const initialPageParam = Number(searchParams.get('page'));
-  const [activePdfPage, setActivePdfPage] = useState<number>(() => {
-    if (initialPageParam && activeDoc.pages.some((p) => p.pdfPage === initialPageParam)) {
-      return initialPageParam;
-    }
-    return activeDoc.pages[1]?.pdfPage ?? activeDoc.pages[0]?.pdfPage ?? 1;
-  });
+  const [activePdfPage, setActivePdfPage] = useState(() =>
+    Number.isInteger(initialPageParam) && initialPageParam >= 1 && initialPageParam <= activeDoc.totalPdfPages
+      ? initialPageParam : activeDoc.pages[0]?.pdfPage ?? 1);
 
   const [highlightedPassageId, setHighlightedPassageId] = useState<string | null>(null);
-  const [zoomPercent, setZoomPercent] = useState<number>(100);
-  const [showOutline, setShowOutline] = useState<boolean>(true);
-  const [docSearch, setDocSearch] = useState<string>('');
   const [splitPercent, setSplitPercent] = useState<number>(48);
   const [mobilePane, setMobilePane] = useState<'reader' | 'ai'>('reader');
 
-  const [answerMode, setAnswerMode] = useState<AnswerMode>('vtu_exam');
+  const [generatorMode, setAnswerMode] = useState<AnswerMode>('vtu_exam');
   const [examMarks, setExamMarks] = useState<ExamMarks>(10);
   const [question, setQuestion] = useState<string>('');
   const [loading, setLoading] = useState<boolean>(false);
-  const [listening, setListening] = useState<boolean>(false);
+  const [exporting, setExporting] = useState(false);
+  const [readReplies, setReadReplies] = useState(false);
+  const autoplay = useRef(false);
+  const request = useRef<AbortController | null>(null);
+  const latest = useRef<HTMLDivElement>(null);
   const [uploadModalOpen, setUploadModalOpen] = useState<boolean>(false);
-  const [rightPaneTab, setRightPaneTab] = useState<'chat' | 'studypack'>(() =>
+  const [rightPaneTab, setRightPaneTab] = useState<'chat' | 'generator' | 'studypack'>(() =>
     searchParams.get('view') === 'studypack' ? 'studypack' : 'chat'
   );
-  const [studyPackSubTab, setStudyPackSubTab] = useState<'summary' | 'glossary' | 'quiz'>('summary');
-  const [studyPackData, setStudyPackData] = useState<DocumentStudyPack | undefined>(
-    activeDoc.studyPack
-  );
-  const [studyPackLoading, setStudyPackLoading] = useState<boolean>(false);
-  const [quizSelections, setQuizSelections] = useState<Record<string, number>>({});
-  const [quizSubmitted, setQuizSubmitted] = useState<boolean>(false);
+  const tutor = rightPaneTab === 'chat';
+  const answerMode = tutor ? 'tutor' : generatorMode;
   const [providerInfo, setProviderInfo] = useState<{
     ollamaOnline: boolean;
     geminiOnline: boolean;
     activeModel: string;
   }>({ ollamaOnline: false, geminiOnline: false, activeModel: 'Checking AI…' });
-  const [attachedImageBase64, setAttachedImageBase64] = useState<string | null>(null);
-  const [attachedImagePreview, setAttachedImagePreview] = useState<string | null>(null);
+  const [files, setFiles] = useState<File[]>([]);
+  const pdf = !tutor && files.length === 1 && /\.pdf$/i.test(files[0].name) ? files[0] : undefined;
+  const [paper,setPaper] = useState<{file:File; index?:PaperIndex; error?:string}>();
+  const [filter,setFilter] = useState('');
+  const [expanded,setExpanded] = useState(true);
+  const [batch,setBatch] = useState<{done:number; running:boolean; notice:string; marks:ExamMarks}>();
+  const index = pdf && paper?.file === pdf ? paper.index : undefined;
+  const paperError = pdf && paper?.file === pdf ? paper.error : undefined;
+  useEffect(() => {
+    setPaper(undefined); setFilter(''); setExpanded(true); setBatch(undefined);
+    if (!pdf) return;
+    const controller = new AbortController();
+    const form = new FormData();
+    form.append('documentId',activeDoc.id);
+    form.append('attachedFiles',pdf);
+    void fetch('/api/ai/paper-questions',{method:'POST',body:form,signal:controller.signal})
+      .then(async response => {
+        const data = await response.json();
+        if (!response.ok) throw new Error(data.error);
+        if (!controller.signal.aborted) setPaper({file:pdf,index:data});
+      }).catch(error => {
+        if (!controller.signal.aborted) setPaper({file:pdf,error:error.message || 'Could not read the PDF.'});
+      });
+    return () => controller.abort();
+  },[pdf,activeDoc.id]);
+  const matches = index?.questions.filter(q => {
+    const normalize = (s:string) => s.toLowerCase().replace(/[().\s]/g,'');
+    return normalize('Page '+q.page+' p.'+q.page+' '+q.label+' '+q.text).includes(normalize(filter));
+  });
+  const [activeHighlight,setActiveHighlight] = useState<PdfHighlight|null>(null);
+  const [snip,setSnip] = useState<{file:File; page:number; bbox:NonNullable<PdfHighlight['bbox']>}>();
+  const composer = useRef<HTMLInputElement>(null);
+  const capture = (file:File,bbox:NonNullable<PdfHighlight['bbox']>) => {
+    if (files.length && !snip) return showToast('Remove other files before asking about one region.');
+    if (file.size > 15*1024*1024) return showToast('Select a smaller region (15 MB maximum).');
+    if (lessonActive.current) endLesson();
+    setSnip({file,page:activePdfPage,bbox});
+    setFiles([file]); setMobilePane('ai');
+    requestAnimationFrame(()=>composer.current?.focus());
+  };
   const fileInputRef = useRef<HTMLInputElement>(null);
 
-  const buildWelcomeMessage = (doc: typeof activeDoc): ChatMessage => {
-    const figureCount = doc.figures?.length || 0;
-    const figureNote =
-      figureCount > 0
-        ? ` **${figureCount} original textbook diagram${figureCount === 1 ? '' : 's'}** are indexed and will be inserted directly into matching answers.`
-        : '';
-    return {
-      id: `welcome-${doc.id}`,
-      role: 'assistant',
-      text: `Ready in **VTU Exam Answer** mode with **"${doc.title}"** as primary reference.${figureNote} Ask any examination question and pick **2, 5, or 10 Marks** to generate complete university exam notes with original textbook diagrams, comparison tables, examples, and exam tips — or ask about an exact PDF/printed page.`,
-      followUps:
-        figureCount > 0
-          ? [
-              'Explain the four types of network topologies with diagrams',
-              'Explain the OSI 7-Layer Reference Model with diagram',
-              `Explain page ${doc.pages[0]?.pdfPage ?? 1}`,
-              'Predict VTU exam questions (2, 5 & 10 marks)',
-            ]
-          : [
-              'Explain the OSI 7-Layer Reference Model with a neat diagram and layer functions',
-              'Differentiate between TCP and UDP with a neat comparison table',
-              `Explain page ${doc.pages[1]?.pdfPage ?? doc.pages[0]?.pdfPage ?? 1}`,
-              'Predict VTU exam questions (2, 5 & 10 marks)',
-            ],
-      createdAt: new Date().toISOString(),
-    };
-  };
+  const [tutorMessages, setTutorMessages] = useState<ChatMessage[]>(() => [{
+    id: 'welcome-tutor', role:'assistant', createdAt:new Date().toISOString(),
+    text: 'What would you like to understand? Ask me a question, share your notes, or start a voice lesson.',
+    followUps: ['Explain this page in simple terms', 'Quiz me on this page, one question at a time'],
+  }]);
+  const [generatorMessages, setGeneratorMessages] = useState<ChatMessage[]>(() => [{
+    id:'welcome-generator', role:'assistant', createdAt:new Date().toISOString(),
+    text:'Choose an answer format, then enter a question or attach a question paper. For a textbook answer, include a topic or PDF page.',
+  }]);
+  const [messages,setMessages] = tutor ? [tutorMessages,setTutorMessages] as const : [generatorMessages,setGeneratorMessages] as const;
+  const questionCount = generatorMessages.filter(m => m.role === 'user').length;
+  async function downloadConversation() {
+    if (!questionCount || exporting || loading) return;
+    setExporting(true);
+    try {
+      const { createAnswerPdf } = await import('../lib/answerPdf');
+      const { bytes, missingFigures } = await createAnswerPdf(activeDoc, generatorMessages);
+      const link = document.createElement('a');
+      const url = URL.createObjectURL(new Blob([new Uint8Array(bytes)], { type: 'application/pdf' }));
+      link.href = url;
+      link.download = sanitizePdfFilename(`${activeDoc.subjectCode}-Answers-${activeDoc.title.slice(0,80)}-${new Date().toISOString().slice(0,10)}`);
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      window.setTimeout(() => URL.revokeObjectURL(url), 30000);
+      if (missingFigures) showToast('PDF created. Unavailable diagrams are marked with their page references.');
+    } catch {
+      showToast('Could not export this chat. Please try again.');
+    } finally {
+      setExporting(false);
+    }
+  }
+  const visiblePane = window.matchMedia('(min-width: 1024px)').matches ? 'desktop' : mobilePane;
+  const voice = useTutorVoice(`${activeDoc.id}:${rightPaneTab}:${visiblePane}`, setQuestion);
+  const { listening } = voice;
+  const [lesson, setLesson] = useState(false);
+  const lessonActive = useRef(false);
 
-  const [messages, setMessages] = useState<ChatMessage[]>(() => [buildWelcomeMessage(activeDoc)]);
-  const lastDocIdRef = useRef<string>(activeDoc.id);
+  function endLesson() {
+    lessonActive.current = false;
+    setLesson(false);
+    voice.stop();
+    voice.releaseLesson();
+    if (loading) {
+      request.current?.abort();
+      setLoading(false);
+    }
+  }
+
+  function listenForQuestion() {
+    voice.toggleMic(words => {
+      if (!lessonActive.current) return;
+      if (/^(stop|end lesson|stop lesson|goodbye)[.!?]*$/i.test(words)) return endLesson();
+      void askQuestion(words, 'tutor');
+    }, endLesson);
+  }
+
+  useEffect(() => {
+    if (!lesson || loading || listening || voice.playing || voice.connecting) return;
+    const timer = window.setTimeout(() => {
+      if (lessonActive.current) listenForQuestion();
+    }, 400);
+    return () => window.clearTimeout(timer);
+  }, [lesson, loading, listening, voice.playing, voice.connecting, messages]);
+
+  useEffect(() => {
+    const hide = () => {
+      if (document.hidden && lessonActive.current) endLesson();
+    };
+    document.addEventListener('visibilitychange', hide);
+    return () => document.removeEventListener('visibilitychange', hide);
+  });
+
+  useEffect(() => {
+    if (lessonActive.current) endLesson();
+  }, [activeDoc.id, rightPaneTab, visiblePane]);
+  const latestReply = messages.at(-1);
+  useEffect(() => {
+    setLoading(false);
+    setQuestion('');
+    setFiles([]);
+    return () => request.current?.abort();
+  }, [activeDoc.id]);
+
+  useEffect(() => {
+    autoplay.current = readReplies && rightPaneTab === 'chat' &&
+      (mobilePane === 'ai' || window.matchMedia('(min-width: 1024px)').matches);
+  }, [readReplies, rightPaneTab, mobilePane]);
+
+  useEffect(() => {
+    if (messages.length > 1) latest.current?.scrollIntoView({ block: 'start' });
+  }, [messages]);
 
   const containerRef = useRef<HTMLDivElement | null>(null);
   const draggingRef = useRef<boolean>(false);
 
-  useEffect(() => {
-    setStudyPackData(activeDoc.studyPack);
-    setQuizSelections({});
-    setQuizSubmitted(false);
-  }, [activeDoc.id, activeDoc.studyPack]);
 
   useEffect(() => {
     if (searchParams.get('view') === 'studypack') {
@@ -143,50 +242,10 @@ export const AiTextbookReader: React.FC = () => {
     }
   }, [searchParams]);
 
-  const fetchOrGenerateStudyPack = async (force = false) => {
-    setStudyPackLoading(true);
-    try {
-      const res = await fetch(`/api/documents/${encodeURIComponent(activeDoc.id)}/study-pack`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ force }),
-      });
-      if (res.ok) {
-        const data = (await res.json()) as { studyPack?: DocumentStudyPack };
-        if (data.studyPack) {
-          setStudyPackData(data.studyPack);
-          await refreshState();
-        }
-      } else {
-        showToast('Unable to generate Study Pack for this document.');
-      }
-    } catch {
-      showToast('Network error while generating Study Pack.');
-    } finally {
-      setStudyPackLoading(false);
-    }
-  };
-
   useEffect(() => {
-    if (rightPaneTab === 'studypack' && !studyPackData && !studyPackLoading) {
-      void fetchOrGenerateStudyPack(false);
-    }
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [rightPaneTab, activeDoc.id]);
-
-  useEffect(() => {
-    if (lastDocIdRef.current !== activeDoc.id) {
-      lastDocIdRef.current = activeDoc.id;
-      setMessages([buildWelcomeMessage(activeDoc)]);
-      setHighlightedPassageId(null);
-    }
-    const requested = Number(searchParams.get('page'));
-    if (requested && activeDoc.pages.some((p) => p.pdfPage === requested)) {
-      setActivePdfPage(requested);
-    } else if (!activeDoc.pages.some((p) => p.pdfPage === activePdfPage)) {
-      setActivePdfPage(activeDoc.pages[0]?.pdfPage ?? 1);
-    }
-  }, [activeDoc, searchParams]);
+    if (Number.isInteger(initialPageParam) && initialPageParam >= 1 && initialPageParam <= activeDoc.totalPdfPages)
+      setActivePdfPage(initialPageParam);
+  }, [initialPageParam, activeDoc.totalPdfPages]);
 
   // Fetch active AI provider status
   useEffect(() => {
@@ -233,25 +292,11 @@ export const AiTextbookReader: React.FC = () => {
     };
   }, []);
 
-  const currentPageIndex = Math.max(
-    0,
-    activeDoc.pages.findIndex((p) => p.pdfPage === activePdfPage)
-  );
-  const currentPageObj = activeDoc.pages[currentPageIndex] || activeDoc.pages[0];
-
-  const matchingSearchPages = useMemo(() => {
-    const q = docSearch.trim().toLowerCase();
-    if (!q) return [];
-    return activeDoc.pages.filter((p) =>
-      p.passages.some(
-        (ps) =>
-          ps.text.toLowerCase().includes(q) ||
-          (ps.heading && ps.heading.toLowerCase().includes(q))
-      )
-    );
-  }, [activeDoc, docSearch]);
+  const currentPageObj = activeDoc.pages.find(p => p.pdfPage === activePdfPage);
 
   const jumpToPdfPage = (pdfPage: number, passageId?: string | null) => {
+    setActiveHighlight(null);
+    if (!Number.isInteger(pdfPage) || pdfPage < 1 || pdfPage > activeDoc.totalPdfPages) return;
     setActivePdfPage(pdfPage);
     const pageObj = activeDoc.pages.find((p) => p.pdfPage === pdfPage);
     const resolvedPassageId =
@@ -273,58 +318,133 @@ export const AiTextbookReader: React.FC = () => {
   };
 
   const jumpToCitation = (citation: RagCitation) => {
-    if (citation.documentId !== activeDoc.id) {
-      navigate(`/reader/${citation.documentId}?page=${citation.pdfPage}`);
-    }
+    if (citation.documentId !== activeDoc.id) return;
     jumpToPdfPage(citation.pdfPage, citation.passageId);
+    const figure=activeDoc.figures?.find(f=>f.pdfPage===citation.pdfPage &&
+      f.caption && (f.caption===citation.heading || citation.excerpt.includes(f.caption)));
+    setActiveHighlight(figure ? {pdfPage:citation.pdfPage,bbox:figure.bbox,label:'Cited figure'} :
+      {pdfPage:citation.pdfPage,querySnippet:citation.excerpt || citation.heading,heading:citation.heading,label:'Cited text'});
   };
+
+  async function answerPaper(prompt = '', confirmed = false) {
+    if (!pdf || loading) return;
+    if (!index) return showToast(paperError || 'Still reading the PDF. Send again when the question list appears.');
+    const total = index.questions.length;
+    if (!total) return showToast('No questions were detected. Try a text PDF or send a screenshot of the question.');
+    let done = batch?.done ?? 0;
+    if (done === total) return showToast('All detected questions already have responses in this chat.');
+    const marks = batch?.marks ?? (/\b2\s*marks?\b/i.test(prompt) ? 2 : /\b5\s*marks?\b/i.test(prompt) ? 5 : /\b10\s*marks?\b/i.test(prompt) ? 10 : examMarks);
+    setQuestion(''); setExpanded(false);
+    if (!confirmed && (total > 10 || index.unreadable.length || index.processed < index.total || batch)) {
+      setBatch({done,marks,running:false,notice:'One AI request per question. This can take time and use provider quota.'});
+      return;
+    }
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setBatch({done,marks,running:true,notice:''});
+    let notice = '';
+    try {
+      while (done < total && !controller.signal.aborted) {
+        const first = done;
+        const form = new FormData();
+        form.append('documentId',activeDoc.id);
+        form.append('mode','vtu_exam');
+        form.append('marks',String(marks));
+        form.append('paperQuestionId',index.questions[first].id);
+        form.append('paperBatch','yes');
+        form.append('attachedFiles',pdf);
+        const response = await fetch('/api/ai/ask',{method:'POST',body:form,signal:controller.signal});
+        for await (const reply of readPaperAnswers(response)) {
+          if (controller.signal.aborted) break;
+          const q = index.questions[done];
+          if (!q || q.id !== reply.questionId) throw new Error('Question order changed. Check the PDF before continuing.');
+          const id = Date.now() + '-' + done;
+          const createdAt = new Date().toISOString();
+          const source = 'Attachment p.' + q.page + ' · ' + q.label;
+          setGeneratorMessages(prev=>[...prev,
+            {id:'usr-'+id,role:'user',mode:'vtu_exam',marks,createdAt,text:source+'\n'+q.text,
+              attachments:[{name:pdf.name,mimeType:pdf.type,sizeBytes:pdf.size}]},
+            {id:'ai-'+id,role:'assistant',mode:'vtu_exam',marks,createdAt,text:reply.text,
+              aiSource:reply.aiSource,modelUsed:reply.modelUsed}
+          ]);
+          done++;
+          setBatch({done,marks,running:true,notice:''});
+        }
+        if (done === first) throw new Error('No response received. Resume to retry.');
+      }
+    } catch (error) {
+      notice = error instanceof Error ? error.message : 'Connection interrupted.';
+    } finally {
+      setLoading(false);
+      setBatch({done,marks,running:false,notice:done === total ? 'Finished. Download the full chat below the answers.' :
+        controller.signal.aborted ? 'Paused. Keep this PDF attached to resume.' : notice});
+    }
+  }
 
   const askQuestion = async (
     promptText: string,
     overrideMode?: AnswerMode,
-    overrideMarks?: ExamMarks
+    overrideMarks?: ExamMarks,
+    selected?: PaperQuestion
   ) => {
-    const trimmed = promptText.trim();
+    if (pdf && !selected && wantsAllAnswers(promptText)) return answerPaper(promptText);
+    if (pdf && !selected && !promptText.trim()) {
+      if (!index) return showToast(paperError || 'Finding questions in your PDF…');
+      if (index.questions.length === 1) selected = index.questions[0];
+      else {
+        setExpanded(true);
+        return showToast('Choose a question or type what you want to ask about this PDF.');
+      }
+    }
+    if (selected) promptText = 'Attachment p.' + selected.page + ' · ' + selected.label + '\n' + selected.text;
+    const trimmed = promptText.trim() || (files.length ? 'Explain and analyze the attached file(s) clearly.' : '');
     if (!trimmed || loading) return;
+    voice.stop();
+    const controller = new AbortController();
+    request.current = controller;
+    const history = messages.slice(-16).flatMap((reply, index, recent) => {
+      const previous = recent[index - 1];
+      return previous?.role === 'user' && reply.id.startsWith('ai-')
+        ? [{ question: previous.text.slice(0, 400), answer: reply.text.slice(0, 1000) }]
+        : [];
+    });
 
-    const isPredictPrompt = /\b(predict\s+vtu|important\s+questions?|question\s+paper)\b/i.test(
-      trimmed
-    );
-    const isConversational = isConversationalQuery(trimmed);
-    const chosenMode: AnswerMode =
-      overrideMode || (isConversational ? 'detailed' : isPredictPrompt ? 'exam_prep' : answerMode);
-    const chosenMarks: ExamMarks | undefined =
-      !isConversational && chosenMode === 'vtu_exam' ? overrideMarks || examMarks : undefined;
+    const chosenMode = tutor ? 'tutor' : overrideMode || generatorMode;
+    const chosenMarks = chosenMode === 'vtu_exam' ? overrideMarks || examMarks : undefined;
 
     const userMsg: ChatMessage = {
       id: `usr-${Date.now()}`,
       role: 'user',
       text: trimmed,
-      mode: isConversational ? undefined : chosenMode,
-      marks: isConversational ? undefined : chosenMarks,
+      attachments: files.map(f => ({name:f.name,mimeType:f.type,sizeBytes:f.size})),
+      mode: tutor ? undefined : chosenMode,
+      marks: chosenMarks,
       createdAt: new Date().toISOString(),
     };
     setMessages((prev) => [...prev, userMsg]);
-    setQuestion('');
-    setLoading(true);
+    if (!selected) setQuestion('');
     setMobilePane('ai');
+    if (selected) setExpanded(false);
+    else setFiles([]);
+    setSnip(undefined);
+    setLoading(true);
 
     try {
+      const payload = {documentId:activeDoc.id, query:trimmed, history:selected ? [] : history, paperQuestionId:selected?.id, liveLesson:lessonActive.current,
+        mode:chosenMode, marks:chosenMarks, currentPdfPage:snip?.page ?? activePdfPage, snipBbox:snip?.bbox};
+      const form = new FormData();
+      for (const [name,value] of Object.entries(payload)) {
+        if (value !== undefined) form.append(name, typeof value === 'string' ? value : JSON.stringify(value));
+      }
+      for (const file of files) form.append('attachedFiles',file);
       const res = await fetch('/api/ai/ask', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          documentId: activeDoc.id,
-          query: trimmed,
-          mode: chosenMode,
-          marks: chosenMarks,
-          currentPdfPage: activePdfPage,
-          userScreenshotBase64: attachedImageBase64 || undefined,
-        }),
+        signal: controller.signal, method:'POST',
+        headers: files.length ? undefined : {'Content-Type':'application/json'},
+        body: files.length ? form : JSON.stringify(payload),
       });
-      setAttachedImageBase64(null);
-      setAttachedImagePreview(null);
       const data = await res.json();
+      if (controller.signal.aborted) return;
       if (!res.ok) {
         setMessages((prev) => [
           ...prev,
@@ -338,7 +458,7 @@ export const AiTextbookReader: React.FC = () => {
         return;
       }
 
-      const isConvResp = Boolean(data.isConversational || isConversational);
+      const isConvResp = Boolean(data.isConversational);
       const assistantMsg: ChatMessage = {
         id: `ai-${Date.now()}`,
         role: 'assistant',
@@ -350,13 +470,17 @@ export const AiTextbookReader: React.FC = () => {
         figureDiagnostics: data.figureDiagnostics,
         resolution: data.resolution,
         followUps: data.followUps || [],
-        aiSource: data.aiSource,
+        aiSource: isConvResp ? undefined : data.aiSource,
         modelUsed: data.modelUsed,
         aiNotice: data.aiNotice,
         webCitations: data.webCitations,
         createdAt: new Date().toISOString(),
       };
       setMessages((prev) => [...prev, assistantMsg]);
+      if (lessonActive.current) {
+        if (voice.canGnani && assistantMsg.text.length <= 1200) void voice.playGnani(assistantMsg.id, assistantMsg.text, true);
+        else void voice.play(assistantMsg.id, assistantMsg.text);
+      } else if (tutor && autoplay.current) voice.play(assistantMsg.id, assistantMsg.text);
 
       // Automatically align highlighted passage if exact page was resolved
       if (data.citations?.[0]) {
@@ -366,6 +490,7 @@ export const AiTextbookReader: React.FC = () => {
         setActivePdfPage(data.figures[0].pdfPage);
       }
     } catch {
+      if (controller.signal.aborted) return;
       setMessages((prev) => [
         ...prev,
         {
@@ -376,7 +501,7 @@ export const AiTextbookReader: React.FC = () => {
         },
       ]);
     } finally {
-      setLoading(false);
+      if (!controller.signal.aborted) setLoading(false);
     }
   };
 
@@ -410,45 +535,6 @@ export const AiTextbookReader: React.FC = () => {
     showToast('Copied answer to clipboard.');
   };
 
-  const handleSpeak = (text: string) => {
-    if (typeof window === 'undefined' || !('speechSynthesis' in window)) {
-      showToast('Speech synthesis is unavailable in this browser.');
-      return;
-    }
-    window.speechSynthesis.cancel();
-    const utterance = new SpeechSynthesisUtterance(text.replace(/\*\*/g, ''));
-    utterance.rate = 1.02;
-    window.speechSynthesis.speak(utterance);
-    showToast('Reading explanation aloud.');
-  };
-
-  const toggleVoiceInput = () => {
-    const SpeechRec =
-      (window as unknown as Record<string, unknown>).SpeechRecognition ||
-      (window as unknown as Record<string, unknown>).webkitSpeechRecognition;
-    if (!SpeechRec) {
-      showToast('Voice recognition is unavailable in this browser; type your question instead.');
-      return;
-    }
-    if (listening) {
-      setListening(false);
-      return;
-    }
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const recognition = new (SpeechRec as any)();
-    recognition.lang = 'en-US';
-    recognition.interimResults = false;
-    setListening(true);
-    recognition.onresult = (event: { results: Array<Array<{ transcript: string }>> }) => {
-      const spoken = event.results?.[0]?.[0]?.transcript || '';
-      if (spoken) setQuestion(spoken);
-      setListening(false);
-    };
-    recognition.onerror = () => setListening(false);
-    recognition.onend = () => setListening(false);
-    recognition.start();
-  };
-
   const backPortalRoute =
     currentUser.role === 'teacher'
       ? '/teacher'
@@ -457,7 +543,7 @@ export const AiTextbookReader: React.FC = () => {
         : '/student';
 
   return (
-    <div className="flex h-screen flex-col overflow-hidden bg-[#F7F6F2] dark:bg-[#0D0E10] text-[#18181B] dark:text-[#F4F4F5]">
+    <div className="flex h-dvh flex-col overflow-hidden bg-[#F7F6F2] dark:bg-[#0D0E10] text-[#18181B] dark:text-[#F4F4F5]">
       {/* Reader Top Bar */}
       <header className="flex h-14 shrink-0 items-center justify-between gap-2 border-b border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] px-2.5 sm:px-5">
         <div className="flex min-w-0 flex-1 items-center gap-2">
@@ -547,160 +633,14 @@ export const AiTextbookReader: React.FC = () => {
           style={{ width: undefined }}
           className={`${
             mobilePane === 'reader' ? 'flex' : 'hidden'
-          } lg:flex min-h-0 flex-1 flex-col border-r border-[#E5E2DC] dark:border-[#26292E]`}
+          } lg:flex min-h-0 min-w-0 flex-1 flex-col border-r border-[#E5E2DC] dark:border-[#26292E]`}
           data-testid="reader-pdf-pane"
         >
-          {/* Reader Controls Bar */}
-          <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E2DC] dark:border-[#26292E] bg-[#EFECE5]/60 dark:bg-[#121417] px-3 py-2 text-xs">
-            <div className="flex items-center gap-1.5">
-              <button
-                type="button"
-                onClick={() => setShowOutline((v) => !v)}
-                aria-label="Toggle page thumbnails and outline"
-                className={`rounded-md p-1.5 transition-colors ${
-                  showOutline
-                    ? 'bg-[#FFFFFF] dark:bg-[#1D2025] text-[#1B5E4B] dark:text-[#34A07D]'
-                    : 'text-[#57534E] dark:text-[#A1A1AA] hover:bg-[#FFFFFF]/60'
-                }`}
-              >
-                <List className="h-4 w-4" />
-              </button>
-
-              <button
-                type="button"
-                disabled={currentPageIndex <= 0}
-                onClick={() => setActivePdfPage(activeDoc.pages[currentPageIndex - 1].pdfPage)}
-                aria-label="Previous indexed page"
-                className="rounded-md p-1.5 text-[#57534E] hover:bg-[#FFFFFF] dark:text-[#A1A1AA] dark:hover:bg-[#1D2025] disabled:opacity-40"
-              >
-                <ChevronLeft className="h-4 w-4" />
-              </button>
-
-              <span className="font-mono font-medium text-[#18181B] dark:text-[#F4F4F5] tabular-nums whitespace-nowrap">
-                PDF p.{currentPageObj?.pdfPage}
-                {currentPageObj?.printedLabel ? ` · Printed p.${currentPageObj.printedLabel}` : ''}
-              </span>
-
-              <button
-                type="button"
-                disabled={currentPageIndex >= activeDoc.pages.length - 1}
-                onClick={() => setActivePdfPage(activeDoc.pages[currentPageIndex + 1].pdfPage)}
-                aria-label="Next indexed page"
-                className="rounded-md p-1.5 text-[#57534E] hover:bg-[#FFFFFF] dark:text-[#A1A1AA] dark:hover:bg-[#1D2025] disabled:opacity-40"
-              >
-                <ChevronRight className="h-4 w-4" />
-              </button>
-            </div>
-
-            <div className="flex items-center gap-2">
-              <div className="relative hidden sm:block">
-                <Search className="pointer-events-none absolute left-2.5 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-[#57534E]" />
-                <input
-                  type="search"
-                  value={docSearch}
-                  onChange={(e) => setDocSearch(e.target.value)}
-                  placeholder="Find in textbook..."
-                  aria-label="Search inside textbook"
-                  className="w-40 rounded-md border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#0D0E10] py-1 pl-8 pr-2 text-xs text-[#18181B] dark:text-[#F4F4F5] focus:border-[#1B5E4B] focus:outline-none"
-                />
-              </div>
-
-              <div className="hidden sm:flex items-center gap-1">
-                <button
-                  type="button"
-                  onClick={() => setZoomPercent((z) => Math.max(85, z - 10))}
-                  aria-label="Zoom out"
-                  className="rounded-md p-1.5 text-[#57534E] hover:bg-[#FFFFFF] dark:text-[#A1A1AA] dark:hover:bg-[#1D2025]"
-                >
-                  <ZoomOut className="h-3.5 w-3.5" />
-                </button>
-                <span className="font-mono text-[11px] tabular-nums w-9 text-center">
-                  {zoomPercent}%
-                </span>
-                <button
-                  type="button"
-                  onClick={() => setZoomPercent((z) => Math.min(130, z + 10))}
-                  aria-label="Zoom in"
-                  className="rounded-md p-1.5 text-[#57534E] hover:bg-[#FFFFFF] dark:text-[#A1A1AA] dark:hover:bg-[#1D2025]"
-                >
-                  <ZoomIn className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            </div>
-          </div>
-
-          {docSearch.trim() && (
-            <div className="flex flex-wrap items-center gap-2 border-b border-[#E5E2DC] dark:border-[#26292E] bg-[#E8F2EE]/60 dark:bg-[#1B5E4B]/15 px-4 py-1.5 text-xs">
-              <span className="text-[#57534E] dark:text-[#A1A1AA]">
-                Matches ({matchingSearchPages.length}):
-              </span>
-              {matchingSearchPages.length === 0 ? (
-                <span>No indexed passage matches “{docSearch}”.</span>
-              ) : (
-                matchingSearchPages.map((p) => (
-                  <button
-                    key={p.pdfPage}
-                    type="button"
-                    onClick={() => setActivePdfPage(p.pdfPage)}
-                    className="font-mono font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline tabular-nums"
-                  >
-                    PDF p.{p.pdfPage}
-                  </button>
-                ))
-              )}
-            </div>
-          )}
-
-          {/* Outline Sidebar + Rendered Paper Folio */}
-          <div className="flex min-h-0 flex-1 overflow-hidden">
-            {showOutline && (
-              <aside className="hidden sm:flex w-48 shrink-0 flex-col overflow-y-auto border-r border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] p-3">
-                <p className="px-1 text-[11px] font-semibold text-[#57534E] dark:text-[#A1A1AA] tabular-nums">
-                  Indexed Pages ({activeDoc.pages.length})
-                  {activeDoc.figures && activeDoc.figures.length > 0
-                    ? ` · ${activeDoc.figures.length} Figures`
-                    : ''}
-                </p>
-                <div className="mt-2 space-y-1.5">
-                  {activeDoc.pages.map((p) => {
-                    const selected = p.pdfPage === currentPageObj?.pdfPage;
-                    return (
-                      <button
-                        key={p.pdfPage}
-                        type="button"
-                        onClick={() => {
-                          setActivePdfPage(p.pdfPage);
-                          setHighlightedPassageId(null);
-                        }}
-                        className={`w-full rounded-lg border p-2.5 text-left transition-colors ${
-                          selected
-                            ? 'border-[#1B5E4B] dark:border-[#34A07D] bg-[#FFFFFF] dark:bg-[#15171A]'
-                            : 'border-[#E5E2DC] dark:border-[#26292E] bg-transparent hover:bg-[#FFFFFF]/70 dark:hover:bg-[#15171A]/60'
-                        }`}
-                      >
-                        <div className="flex items-center justify-between font-mono text-[11px] tabular-nums">
-                          <span className="font-semibold text-[#18181B] dark:text-[#F4F4F5]">
-                            PDF {p.pdfPage}
-                          </span>
-                          <span className="text-[#57534E] dark:text-[#A1A1AA]">
-                            {p.printedLabel ? `p.${p.printedLabel}` : '—'}
-                          </span>
-                        </div>
-                        <p className="mt-1 line-clamp-2 text-[11px] leading-snug text-[#57534E] dark:text-[#A1A1AA]">
-                          {p.section}
-                        </p>
-                      </button>
-                    );
-                  })}
-                </div>
-              </aside>
-            )}
-
-            {/* Authentic Textbook Folio Canvas */}
-            <div className="flex-1 overflow-y-auto bg-[#EFECE5]/45 dark:bg-[#090A0C] p-4 sm:p-8">
+          <TextbookCanvas doc={activeDoc} page={activePdfPage} jump={jumpToPdfPage}
+            highlight={activeHighlight} dismiss={()=>setActiveHighlight(null)}
+            onSnip={rightPaneTab==='studypack' || loading ? undefined : capture}>
               {currentPageObj ? (
                 <article
-                  style={{ fontSize: `${zoomPercent}%` }}
                   className="mx-auto max-w-2xl rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-6 sm:p-10 shadow-xs"
                 >
                   {/* Running folio header */}
@@ -803,12 +743,11 @@ export const AiTextbookReader: React.FC = () => {
                                 <span>{passage.diagramCaption}</span>
                                 <button
                                   type="button"
-                                  onClick={() =>
-                                    askQuestion(
-                                      `Explain the diagram on PDF page ${currentPageObj.pdfPage}`,
-                                      'diagram'
-                                    )
-                                  }
+                                  onClick={() => {
+                                    setRightPaneTab('chat');
+                                    setMobilePane('ai');
+                                    setQuestion(`Explain the diagram on PDF page ${currentPageObj.pdfPage}`);
+                                  }}
                                   className="font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline whitespace-nowrap"
                                 >
                                   Explain this diagram →
@@ -829,11 +768,10 @@ export const AiTextbookReader: React.FC = () => {
                 </article>
               ) : (
                 <div className="py-20 text-center text-sm text-[#57534E]">
-                  Select an indexed page to begin reading.
+                  PDF p.{activePdfPage} has no indexed text.
                 </div>
               )}
-            </div>
-          </div>
+          </TextbookCanvas>
         </section>
 
         {/* Desktop Drag Resize Handle */}
@@ -860,47 +798,19 @@ export const AiTextbookReader: React.FC = () => {
         >
           {/* Mode Selector Bar */}
           <div className="border-b border-[#E5E2DC] dark:border-[#26292E] px-4 py-3">
-            <div className="flex items-center justify-between gap-2">
-              <div className="flex items-center gap-2 min-w-0">
-                <BookOpen className="h-4 w-4 shrink-0 text-[#1B5E4B] dark:text-[#34A07D]" />
-                <h2 className="font-sans text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5] truncate">
-                  CampusConnect AI
-                </h2>
-              </div>
-              <div className="flex items-center gap-2 shrink-0">
-                <div className="inline-flex rounded-lg bg-[#EFECE5] dark:bg-[#0D0E10] p-0.5 text-[11px] font-semibold">
-                  <button
-                    type="button"
-                    onClick={() => setRightPaneTab('chat')}
-                    className={`rounded-md px-2.5 py-1 transition-colors ${
-                      rightPaneTab === 'chat'
-                        ? 'bg-[#FFFFFF] dark:bg-[#1B5E4B] text-[#1B5E4B] dark:text-white shadow-xs'
-                        : 'text-[#57534E] dark:text-[#A1A1AA]'
-                    }`}
-                  >
-                    AI Tutor
-                  </button>
-                  <button
-                    type="button"
-                    onClick={() => setRightPaneTab('studypack')}
-                    className={`inline-flex items-center gap-1 rounded-md px-2.5 py-1 transition-colors ${
-                      rightPaneTab === 'studypack'
-                        ? 'bg-[#FFFFFF] dark:bg-[#1B5E4B] text-[#1B5E4B] dark:text-white shadow-xs'
-                        : 'text-[#57534E] dark:text-[#A1A1AA]'
-                    }`}
-                  >
-                    <Sparkles className="h-3 w-3" />
-                    Study Pack
-                  </button>
-                </div>
-                <div className="hidden sm:flex items-center gap-1.5 font-mono text-[11px] text-[#57534E] dark:text-[#A1A1AA] bg-[#F7F6F2] dark:bg-[#0D0E10] px-2 py-0.5 rounded-full border border-[#E5E2DC] dark:border-[#26292E]">
-                  <span className={`inline-block h-1.5 w-1.5 rounded-full ${providerInfo.ollamaOnline ? 'bg-emerald-500 animate-pulse' : providerInfo.geminiOnline ? 'bg-blue-500' : 'bg-amber-500'}`} />
-                  <span>{providerInfo.activeModel}</span>
-                </div>
-              </div>
-            </div>
-
-            {rightPaneTab === 'chat' ? (
+            <nav className="flex flex-wrap items-center gap-1 text-xs font-semibold" aria-label="Learning tools">
+              {(['chat','generator','studypack'] as const).map((tab,i) =>
+                <button key={tab} type="button" disabled={batch?.running} aria-pressed={rightPaneTab === tab}
+                  className="rounded-lg px-2 py-2 hover:bg-emerald-500/10 aria-pressed:bg-[#1B5E4B] aria-pressed:text-white"
+                  onClick={() => {
+                    if (tab === rightPaneTab) return;
+                    if (lessonActive.current) endLesson();
+                    voice.stop();
+                    setQuestion(''); setFiles([]); setSnip(undefined); setRightPaneTab(tab);
+                  }}>{['AI Tutor','Answer Generator','Study Pack'][i]}</button>)}
+              {tutor && <span className="ml-auto text-[10px] opacity-70">{providerInfo.geminiOnline ? 'Gemini' : providerInfo.activeModel}</span>}
+            </nav>
+            {rightPaneTab === 'generator' && (
               <>
                 <div className="mt-2.5 flex gap-1 overflow-x-auto pb-0.5" role="group" aria-label="Explanation mode">
                   {ANSWER_MODES.map((m) => (
@@ -947,255 +857,21 @@ export const AiTextbookReader: React.FC = () => {
                   </div>
                 )}
               </>
-            ) : (
-              <div className="mt-2.5 flex items-center justify-between gap-2">
-                <div className="flex gap-1">
-                  {([
-                    { id: 'summary', label: '1-Page Summary', icon: BookOpen },
-                    { id: 'glossary', label: 'Glossary', icon: BookMarked },
-                    { id: 'quiz', label: 'Practice Quiz', icon: HelpCircle },
-                  ] as const).map((sub) => {
-                    const Icon = sub.icon;
-                    return (
-                      <button
-                        key={sub.id}
-                        type="button"
-                        onClick={() => setStudyPackSubTab(sub.id)}
-                        className={`inline-flex items-center gap-1.5 rounded-md px-2.5 py-1 text-xs font-medium transition-colors whitespace-nowrap ${
-                          studyPackSubTab === sub.id
-                            ? 'bg-[#1B5E4B] dark:bg-[#34A07D] text-white dark:text-[#0D0E10]'
-                            : 'bg-[#F7F6F2] dark:bg-[#0D0E10] text-[#57534E] dark:text-[#A1A1AA]'
-                        }`}
-                      >
-                        <Icon className="h-3 w-3" />
-                        {sub.label}
-                      </button>
-                    );
-                  })}
-                </div>
-                <button
-                  type="button"
-                  disabled={studyPackLoading}
-                  onClick={() => void fetchOrGenerateStudyPack(true)}
-                  className="inline-flex items-center gap-1 rounded-md border border-[#E5E2DC] dark:border-[#26292E] px-2 py-1 text-[11px] font-medium text-[#57534E] dark:text-[#A1A1AA] hover:text-[#18181B] disabled:opacity-50"
-                >
-                  <RefreshCw className={`h-3 w-3 ${studyPackLoading ? 'animate-spin' : ''}`} />
-                  Regenerate
-                </button>
-              </div>
             )}
           </div>
 
           {rightPaneTab === 'studypack' ? (
-            <div className="flex-1 overflow-y-auto px-4 py-4 space-y-4" data-testid="study-pack-pane">
-              {studyPackLoading && !studyPackData ? (
-                <div className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] p-8 text-center">
-                  <Loader2 className="mx-auto h-5 w-5 animate-spin text-[#1B5E4B] dark:text-[#34A07D]" />
-                  <p className="mt-2 text-xs font-medium">
-                    Generating 1-page summary, terminology glossary, and practice quiz for "{activeDoc.title}"…
-                  </p>
-                </div>
-              ) : studyPackData ? (
-                <>
-                  <div className="flex items-center justify-between text-[11px] font-mono text-[#57534E] dark:text-[#A1A1AA]">
-                    <span>Auto-generated Study Pack · {studyPackData.modelUsed}</span>
-                    <span>
-                      {studyPackData.summaryBullets.length} bullets · {studyPackData.glossary.length} terms · {studyPackData.quizQuestions.length} quiz Qs
-                    </span>
-                  </div>
-
-                  {studyPackSubTab === 'summary' && (
-                    <div className="space-y-2.5">
-                      <h3 className="font-editorial text-lg font-medium">1-Page Key Revision Summary</h3>
-                      <div className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2]/70 dark:bg-[#0D0E10]/70 p-4 space-y-2.5">
-                        {studyPackData.summaryBullets.map((bullet, idx) => {
-                          const pageMatch = bullet.match(/\[p\.(\d+)\]/i);
-                          const pNum = pageMatch ? Number(pageMatch[1]) : null;
-                          return (
-                            <div key={idx} className="flex items-start gap-2.5 text-sm leading-relaxed">
-                              <span className="mt-1 font-mono text-xs font-semibold text-[#1B5E4B] dark:text-[#34A07D]">
-                                {idx + 1}.
-                              </span>
-                              <div className="flex-1">
-                                <span>{bullet.replace(/\s*\[p\.\d+\]/gi, '')}</span>
-                                {pNum && (
-                                  <button
-                                    type="button"
-                                    onClick={() => jumpToPdfPage(pNum)}
-                                    className="ml-2 inline-flex items-center rounded bg-[#E8F3EF] dark:bg-[#102E25] px-1.5 py-0.5 font-mono text-[11px] font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline"
-                                  >
-                                    PDF p.{pNum}
-                                  </button>
-                                )}
-                              </div>
-                            </div>
-                          );
-                        })}
-                      </div>
-                    </div>
-                  )}
-
-                  {studyPackSubTab === 'glossary' && (
-                    <div className="space-y-2.5">
-                      <h3 className="font-editorial text-lg font-medium">Key Terminology Glossary</h3>
-                      <div className="grid grid-cols-1 gap-2.5">
-                        {studyPackData.glossary.map((item, idx) => (
-                          <div
-                            key={idx}
-                            className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2]/70 dark:bg-[#0D0E10]/70 p-3.5"
-                          >
-                            <div className="flex items-center justify-between gap-2">
-                              <span className="text-sm font-semibold text-[#1B5E4B] dark:text-[#34A07D]">
-                                {item.term}
-                              </span>
-                              {item.pdfPage && (
-                                <button
-                                  type="button"
-                                  onClick={() => jumpToPdfPage(item.pdfPage!)}
-                                  className="font-mono text-[11px] text-[#57534E] dark:text-[#A1A1AA] hover:text-[#1B5E4B] hover:underline"
-                                >
-                                  PDF p.{item.pdfPage}
-                                </button>
-                              )}
-                            </div>
-                            <p className="mt-1 text-xs leading-relaxed text-[#18181B] dark:text-[#E4E4E7]">
-                              {item.definition}
-                            </p>
-                          </div>
-                        ))}
-                      </div>
-                    </div>
-                  )}
-
-                  {studyPackSubTab === 'quiz' && (
-                    <div className="space-y-4">
-                      <div className="flex items-center justify-between">
-                        <h3 className="font-editorial text-lg font-medium">Practice Quiz</h3>
-                        {quizSubmitted && (
-                          <span className="font-mono text-xs font-semibold text-[#1B5E4B] dark:text-[#34A07D]">
-                            Score:{' '}
-                            {studyPackData.quizQuestions.filter(
-                              (q) => quizSelections[q.id] === q.correctIndex
-                            ).length}
-                            /{studyPackData.quizQuestions.length}
-                          </span>
-                        )}
-                      </div>
-
-                      {studyPackData.quizQuestions.map((q, qIdx) => {
-                        const selected = quizSelections[q.id];
-                        return (
-                          <div
-                            key={q.id}
-                            className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2]/70 dark:bg-[#0D0E10]/70 p-4 space-y-2.5"
-                          >
-                            <div className="flex items-start justify-between gap-2">
-                              <p className="text-sm font-semibold">
-                                Q{qIdx + 1}. {q.question}
-                              </p>
-                              {q.pdfPage && (
-                                <button
-                                  type="button"
-                                  onClick={() => jumpToPdfPage(q.pdfPage!)}
-                                  className="shrink-0 font-mono text-[11px] text-[#1B5E4B] dark:text-[#34A07D] hover:underline"
-                                >
-                                  p.{q.pdfPage}
-                                </button>
-                              )}
-                            </div>
-
-                            <div className="space-y-1.5">
-                              {q.options.map((opt, optIdx) => {
-                                const isChosen = selected === optIdx;
-                                const isCorrect = q.correctIndex === optIdx;
-                                let optionCls =
-                                  'border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A]';
-                                if (quizSubmitted) {
-                                  if (isCorrect) {
-                                    optionCls =
-                                      'border-[#1B5E4B] bg-[#E8F3EF] dark:bg-[#102E25] text-[#1B5E4B] dark:text-[#34A07D] font-medium';
-                                  } else if (isChosen && !isCorrect) {
-                                    optionCls =
-                                      'border-[#B91C1C] bg-[#FEE2E2]/50 dark:bg-[#450A0A]/40 text-[#B91C1C] dark:text-[#FCA5A5]';
-                                  }
-                                } else if (isChosen) {
-                                  optionCls =
-                                    'border-[#1B5E4B] dark:border-[#34A07D] bg-[#E8F3EF]/60 dark:bg-[#102E25]/60';
-                                }
-
-                                return (
-                                  <button
-                                    key={optIdx}
-                                    type="button"
-                                    disabled={quizSubmitted}
-                                    onClick={() =>
-                                      setQuizSelections((prev) => ({ ...prev, [q.id]: optIdx }))
-                                    }
-                                    className={`w-full text-left rounded-lg border px-3 py-2 text-xs transition-colors flex items-center justify-between gap-2 ${optionCls}`}
-                                  >
-                                    <span>
-                                      <strong className="font-mono mr-1.5">
-                                        {String.fromCharCode(65 + optIdx)}.
-                                      </strong>
-                                      {opt}
-                                    </span>
-                                    {quizSubmitted && isCorrect && (
-                                      <CheckCircle2 className="h-3.5 w-3.5 shrink-0" />
-                                    )}
-                                  </button>
-                                );
-                              })}
-                            </div>
-
-                            {quizSubmitted && (
-                              <p className="text-xs text-[#57534E] dark:text-[#A1A1AA] border-t border-[#E5E2DC] dark:border-[#26292E] pt-2">
-                                <strong>Explanation:</strong> {q.explanation}
-                              </p>
-                            )}
-                          </div>
-                        );
-                      })}
-
-                      <div className="flex items-center gap-2">
-                        {!quizSubmitted ? (
-                          <button
-                            type="button"
-                            onClick={() => setQuizSubmitted(true)}
-                            disabled={
-                              Object.keys(quizSelections).length < studyPackData.quizQuestions.length
-                            }
-                            className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2 text-xs font-semibold text-white dark:text-[#0D0E10] disabled:opacity-50"
-                          >
-                            Check Answers ({Object.keys(quizSelections).length}/
-                            {studyPackData.quizQuestions.length})
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setQuizSelections({});
-                              setQuizSubmitted(false);
-                            }}
-                            className="rounded-lg border border-[#E5E2DC] dark:border-[#26292E] px-4 py-2 text-xs font-semibold"
-                          >
-                            Retake Quiz
-                          </button>
-                        )}
-                      </div>
-                    </div>
-                  )}
-                </>
-              ) : null}
-            </div>
+            <ReaderStudyPack doc={activeDoc} page={activePdfPage} jump={jumpToPdfPage} />
           ) : (
           <>
           {/* Conversation Stream */}
           <div className="flex-1 space-y-5 overflow-y-auto px-4 py-4">
             {messages.map((msg) => (
-              <div key={msg.id} className={msg.role === 'user' ? 'flex justify-end' : ''}>
+              <div key={msg.id} ref={msg === messages.at(-1) ? latest : null} className={msg.role === 'user' ? 'flex justify-end' : ''}>
                 {msg.role === 'user' ? (
                   <div className="max-w-[85%] rounded-xl bg-[#1B5E4B] dark:bg-[#34A07D] px-4 py-2.5 text-sm text-white dark:text-[#0D0E10]">
                     <p>{msg.text}</p>
+                    {msg.attachments?.map((file,i) => <div key={i} className="mt-1 break-all text-xs opacity-90">📎 {file.name}</div>)}
                     {msg.mode && (
                       <p className="mt-1 text-[11px] opacity-85 tabular-nums">
                         {msg.mode === 'vtu_exam'
@@ -1230,7 +906,11 @@ export const AiTextbookReader: React.FC = () => {
                     <ExamAnswerRenderer
                       content={msg.text}
                       figures={msg.figures}
-                      onJumpToPage={(pdfPage) => jumpToPdfPage(pdfPage)}
+                      onJumpToPage={(pdfPage,figure) => {
+                        jumpToPdfPage(pdfPage);
+                        if (figure?.documentId===activeDoc.id && figure.bbox)
+                          setActiveHighlight({pdfPage,bbox:figure.bbox,label:'Cited figure'});
+                      }}
                     />
 
                     {msg.aiNotice && (
@@ -1264,7 +944,7 @@ export const AiTextbookReader: React.FC = () => {
                     {msg.citations && msg.citations.length > 0 && (
                       <div className="border-t border-[#E5E2DC] dark:border-[#26292E] pt-3">
                         <p className="text-[11px] font-semibold text-[#57534E] dark:text-[#A1A1AA]">
-                          Verified Source Citations (click to jump & highlight)
+                          Textbook sources · Select a passage to open its PDF page
                         </p>
                         <div className="mt-2 space-y-1.5">
                           {msg.citations.map((cit) => (
@@ -1284,7 +964,7 @@ export const AiTextbookReader: React.FC = () => {
                               </span>
                               <span className="shrink-0 font-mono text-[11px] font-semibold text-[#1B5E4B] dark:text-[#34A07D] tabular-nums whitespace-nowrap">
                                 PDF p.{cit.pdfPage}
-                                {cit.printedLabel ? ` · Pr. ${cit.printedLabel}` : ''}
+                                {cit.printedLabel ? ` · Printed p.${cit.printedLabel}` : ''}
                               </span>
                             </button>
                           ))}
@@ -1310,14 +990,15 @@ export const AiTextbookReader: React.FC = () => {
                           <Copy className="h-3.5 w-3.5" />
                           Copy
                         </button>
-                        <button
+                        {tutor && <button
                           type="button"
-                          onClick={() => handleSpeak(msg.text)}
+                          onClick={() => voice.playing === msg.id ? voice.stop() : voice.play(msg.id, msg.text)}
+                          disabled={!voice.supported}
                           className="inline-flex items-center gap-1 hover:text-[#18181B] dark:hover:text-[#F4F4F5]"
                         >
                           <Volume2 className="h-3.5 w-3.5" />
-                          Listen
-                        </button>
+                          {voice.playing === msg.id ? 'Stop' : 'Replay'}
+                        </button>}
                       </div>
                     )}
 
@@ -1340,7 +1021,7 @@ export const AiTextbookReader: React.FC = () => {
               </div>
             ))}
 
-            {loading && (
+            {loading && !batch?.running && (
               <div className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] p-4 text-xs text-[#57534E] dark:text-[#A1A1AA]">
                 {answerMode === 'vtu_exam'
                   ? `Drafting complete ${examMarks}-mark VTU examination answer with diagrams & tables...`
@@ -1349,59 +1030,176 @@ export const AiTextbookReader: React.FC = () => {
             )}
           </div>
 
+          {!tutor && questionCount > 0 && (
+            <div className="flex shrink-0 flex-wrap items-center justify-between gap-2 border-t border-stone-400/25 px-4 py-2 text-xs">
+              <span className="opacity-75">Full chat · {questionCount} {questionCount === 1 ? 'question' : 'questions'}</span>
+              <button type="button" onClick={downloadConversation} disabled={loading || exporting}
+                className="inline-flex items-center gap-2 rounded-lg bg-[#1B5E4B] px-3 py-2 font-semibold text-white hover:bg-[#14493A] disabled:opacity-50">
+                <Download size={15} />{exporting ? 'Preparing PDF…' : 'Download full chat PDF'}
+              </button>
+            </div>
+          )}
           {/* Prompt Composer + Voice Tutor + Diagram Upload */}
           <form
             onSubmit={(e) => {
               e.preventDefault();
               askQuestion(question);
             }}
-            className="border-t border-[#E5E2DC] dark:border-[#26292E] p-3"
+            className="max-h-[50%] overflow-y-auto shrink-0 border-t border-[#E5E2DC] dark:border-[#26292E] p-3"
           >
-            {attachedImagePreview && (
-              <div className="mb-2 flex items-center gap-2 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] p-1.5 px-2.5 w-fit">
-                <img src={attachedImagePreview} alt="Diagram preview" className="h-8 w-8 object-cover rounded border" />
-                <span className="text-xs text-[#57534E] dark:text-[#A1A1AA]">Attached diagram image</span>
-                <button
-                  type="button"
-                  onClick={() => { setAttachedImageBase64(null); setAttachedImagePreview(null); }}
-                  className="text-[#A1A1AA] hover:text-[#B91C1C] ml-1"
-                >
-                  <X className="h-3.5 w-3.5" />
-                </button>
-              </div>
-            )}
-            <div className="flex items-center gap-2">
-              <input
-                ref={fileInputRef}
-                type="file"
-                accept="image/*"
-                className="hidden"
-                onChange={(e) => {
-                  const file = e.target.files?.[0];
-                  if (file) {
-                    const reader = new FileReader();
-                    reader.onload = () => {
-                      const res = reader.result as string;
-                      setAttachedImagePreview(res);
-                      const b64 = res.split(',')[1] || res;
-                      setAttachedImageBase64(b64);
-                    };
-                    reader.readAsDataURL(file);
-                  }
-                }}
+            {tutor && <div className="mb-2 flex items-center gap-3 text-xs">
+              {!voice.local && <TutorAvatar speaking={voice.speaking} listening={listening} />}
+              <video
+                ref={voice.video}
+                playsInline
+                aria-label="AI-generated tutor video"
+                className={voice.local && voice.connected
+                  ? 'w-2/5 max-w-60 max-h-[25vh] rounded-xl bg-black object-contain'
+                  : 'hidden'}
               />
+              <div className="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+                {voice.canDictate && (
+                  <>
+                    <button type="button" disabled={!lesson && (loading || listening || !!voice.playing || !!question.trim())}
+                      className="rounded-md bg-[#1B5E4B] px-3 py-2 text-white disabled:opacity-50"
+                      onClick={() => {
+                        if (lesson) return endLesson();
+                        voice.prepareLesson();
+                        lessonActive.current = true;
+                        setLesson(true);
+                        listenForQuestion();
+                      }}>
+                      {lesson ? 'End lesson' : 'Start voice lesson'}
+                    </button>
+                    {lesson && voice.playing && (
+                      <button type="button" onClick={listenForQuestion} className="font-semibold underline">Interrupt and speak</button>
+                    )}
+                    <span>{lesson ? 'Pause after your question. Say “end lesson” to finish.' : voice.canRecord ? 'Gnani processes your microphone audio and replies using credits.' : 'Uses browser dictation and speech.'}</span>
+                  </>
+                )}
+                {voice.canUseLocal && !lesson && (
+                  <button type="button" aria-pressed={voice.local} onClick={voice.toggleLocal}
+                    className="rounded-md border border-current px-2 py-1 font-semibold text-[#1B5E4B] dark:text-[#65C49C]">
+                    {voice.local ? 'Disconnect video' : 'Connect video tutor'}
+                  </button>
+                )}
+                <span role="status" className="w-full font-medium">
+                  {voice.transcribing ? 'Transcribing…' : listening ? 'Listening…' : voice.connecting ? 'Connecting to AIAvatar…'
+                    : voice.speaking ? 'Speaking…' : voice.playing ? 'Starting audio…'
+                    : voice.notice || (loading ? 'Preparing your answer…' : voice.connected
+                      ? 'AI video connected · Kokoro English' : voice.local
+                        ? 'Local video selected · Connects on playback' : 'Ask me about your textbook')}
+                </span>
+                {!lesson && (voice.supported ? (
+                  <label className="inline-flex items-center gap-1.5">
+                    <input type="checkbox" checked={readReplies} onChange={event => {
+                      setReadReplies(event.target.checked);
+                      if (!event.target.checked && voice.playing) voice.stop();
+                    }} />
+                    Read replies aloud
+                  </label>
+                ) : <span>Audio unavailable. Replies appear in the chat.</span>)}
+                {!lesson && voice.canChooseVoice && !voice.local && (
+                  <select aria-label="Tutor voice" className="max-w-full rounded border bg-white dark:bg-[#15171A] p-1"
+                    value={voice.kokoro ? 'kokoro' : voice.selectedVoice}
+                    onChange={event => voice.chooseVoice(event.target.value)}>
+                    <option value="browser">Browser voice (fast)</option>
+                    {voice.installedVoices.map(v => (
+                      <option key={v.voiceURI} value={v.voiceURI}>{v.name} · {v.lang} · Local</option>
+                    ))}
+                    {voice.hasKokoro && <option value="kokoro">Kokoro English</option>}
+                  </select>
+                )}
+                {voice.playing ? (
+                  <button type="button" className="font-semibold underline" onClick={voice.stop}>Stop playback</button>
+                ) : voice.supported && !listening && latestReply?.id.startsWith('ai-') && (
+                  <button type="button" className="inline-flex items-center gap-1 font-semibold underline"
+                    onClick={() => voice.play(latestReply.id, latestReply.text)}>
+                    <Volume2 className="size-4" /> Play latest reply
+                  </button>
+                )}
+                {voice.canGnani && !voice.playing && !listening && latestReply?.id.startsWith('ai-') && (
+                  <div className="w-full">
+                    <button type="button" className="font-semibold underline"
+                      onClick={() => voice.playGnani(latestReply.id, latestReply.text)}>
+                      Gnani voice preview
+                    </button>
+                    <span> · Sends up to 1,200 characters to Gnani. Uses credits.</span>
+                  </div>
+                )}
+                {!voice.canDictate && <span>Use HTTPS and allow microphone access, or type your question.</span>}
+              </div>
+            </div>}
+            {files.length > 0 && <div className="mb-2 flex flex-wrap gap-1">
+              {files.map((file,i) => <div key={i} className="flex max-w-full items-center gap-2 rounded-lg border border-stone-400/40 p-2 text-xs">
+                {file.type.startsWith('image/') ? <ImageChip file={file} /> : <b>{file.name.split('.').pop()?.toUpperCase()}</b>}
+                <span className="truncate">{file===snip?.file ? 'Snipped Region · PDF p.'+snip.page : file.name}</span>
+                <span className="whitespace-nowrap">{Math.ceil(file.size / 1024)} KB</span>
+                <button type="button" disabled={batch?.running} aria-label={'Remove ' + file.name} onClick={() => {setSnip(undefined);setFiles(prev => prev.filter((_,j) => i !== j));}}><X size={15}/></button>
+              </div>)}
+              <small className="w-full">{pdf ? 'Single and bulk answers send each question’s page to AI. Other requests send the full PDF.' : 'Sent with this question to AI providers. Text previews cover up to 24,000 characters per file.'}</small>
+            </div>}
+            {pdf && <div className="mb-2 rounded-lg border border-stone-400/40 p-2 text-xs">
+              {!index ? <span role="status">{paperError || 'Finding questions in your PDF…'}</span> : <>
+                {index.processed < index.total && <p>Checked the first {index.processed} of {index.total} pages.</p>}
+                {!!index.unreadable.length && <p>No readable text on pages {index.unreadable.join(', ')}. Try a clear screenshot.</p>}
+                {!index.questions.length ? <p>No clear questions detected. Type the question and page below.</p> : <>
+                  <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+                    {batch && <span role="status" className="flex-1">
+                      <b>VTU · {batch.marks} marks · {batch.done}/{index.questions.length} responses</b>
+                      <br/>{batch.running ? 'Working on question '+Math.min(batch.done+1,index.questions.length)+'…' : batch.notice}
+                    </span>}
+                    {batch?.running ?
+                      <button type="button" className="rounded border px-3 py-2" onClick={()=>request.current?.abort()}>Pause</button>
+                      : batch?.done !== index.questions.length &&
+                      <button type="button" className="rounded bg-[#1B5E4B] px-3 py-2 font-semibold text-white" disabled={loading}
+                        onClick={()=>answerPaper('',!!batch)}>
+                        {batch ? batch.done ? 'Resume' : 'Start '+index.questions.length+' answers' : 'Answer all '+index.questions.length+' · VTU'}
+                      </button>}
+                  </div>
+                  <button type="button" className="font-bold" aria-expanded={expanded} onClick={()=>setExpanded(!expanded)}>
+                    {index.questions.length} questions detected · {expanded ? 'Hide' : 'Show questions'}
+                  </button>
+                  {expanded && <>
+                    <input type="search" className="my-2 w-full rounded border border-stone-400/50 bg-transparent p-2" placeholder="Search by topic, Q1(a), module or page" aria-label="Search PDF questions"
+                      value={filter} onChange={e=>setFilter(e.target.value)} onKeyDown={e=>{if(e.key==='Enter')e.preventDefault();}}/>
+                    <div className="max-h-44 overflow-y-auto divide-y divide-stone-400/30">
+                      {!matches?.length && <p>No matches. Try a different term or check the original paper.</p>}
+                      {matches?.map(q=><button key={q.id} type="button" disabled={loading}
+                        onClick={()=>askQuestion('',undefined,undefined,q)}
+                        className="block w-full p-2 text-left hover:bg-sky-500/10 disabled:opacity-50">
+                        <b className="block text-sky-700 dark:text-sky-300">Answer · p.{q.page} · {q.label}{q.marks ? ' · '+q.marks+' marks' : ''}</b>
+                        {q.text}
+                      </button>)}
+                    </div>
+                  </>}
+                </>}
+              </>}
+            </div>}
+            <div className="flex items-center gap-2">
+              <input ref={fileInputRef} type="file" multiple className="hidden"
+                accept=".pdf,.png,.jpg,.jpeg,.webp,.txt,.md,.csv,.json,.py,.c,.cpp,.java,.js,.ts"
+                onChange={e => {
+                  const batch = [...files,...Array.from(e.target.files || [])];
+                  e.target.value = '';
+                  if (batch.length > 3 || batch.some(f => !f.size || f.size > 15*1024*1024))
+                    return showToast('Attach up to three nonempty files, 15 MB each.');
+                  setFiles(batch);
+                }} />
               <button
                 type="button"
-                onClick={() => fileInputRef.current?.click()}
-                title="Attach diagram screenshot or photo"
+                disabled={!!snip || batch?.running} onClick={() => fileInputRef.current?.click()}
+                title="Attach files (up to 3, 15 MB each)"
                 className="rounded-lg border border-[#E5E2DC] dark:border-[#26292E] p-2.5 text-[#57534E] dark:text-[#A1A1AA] hover:text-[#18181B] dark:hover:text-[#F4F4F5] transition-colors"
               >
                 <ImageIcon className="h-4 w-4" />
               </button>
-              <button
+              {tutor && <button
                 type="button"
-                onClick={toggleVoiceInput}
-                aria-label={listening ? 'Stop voice input' : 'Ask with voice tutor'}
+                onClick={() => lesson ? (listening ? endLesson() : listenForQuestion()) : voice.toggleMic()}
+                disabled={!voice.canDictate || loading}
+                aria-label={listening ? 'Stop voice input' : voice.canRecord ? 'Dictate question with Gnani' : 'Dictate question'}
+                title={listening ? 'Stop voice input' : voice.canRecord ? 'Dictate with Gnani (uses credits), then press Send' : 'Dictate question'}
                 className={`rounded-lg border p-2.5 transition-colors ${
                   listening
                     ? 'border-[#B91C1C] bg-[#B91C1C]/10 text-[#B91C1C]'
@@ -1409,22 +1207,24 @@ export const AiTextbookReader: React.FC = () => {
                 }`}
               >
                 {listening ? <MicOff className="h-4 w-4" /> : <Mic className="h-4 w-4" />}
-              </button>
+              </button>}
               <input
                 type="text"
+                ref={composer}
                 value={question}
+                style={{ minWidth: 0 }}
                 onChange={(e) => setQuestion(e.target.value)}
-                placeholder={
+                placeholder={snip ? 'Ask about this snip...' :
                   answerMode === 'vtu_exam'
                     ? `Paste VTU exam question (${examMarks} Marks) e.g. "Explain twisted-pair cable"`
-                    : 'Ask e.g. "Explain page 67" or "Explain twisted-pair cable"'
+                    : 'Ask a question or follow up…'
                 }
                 aria-label="Ask CampusConnect AI about this textbook"
                 className="flex-1 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-2 text-sm text-[#18181B] dark:text-[#F4F4F5] focus:border-[#1B5E4B] focus:outline-none"
               />
               <button
                 type="submit"
-                disabled={loading || (!question.trim() && !attachedImageBase64)}
+                disabled={loading || (!question.trim() && !files.length)}
                 aria-label="Send question"
                 className="rounded-lg bg-[#1B5E4B] dark:bg-[#34A07D] p-2.5 text-white dark:text-[#0D0E10] hover:bg-[#14493A] dark:hover:bg-[#2B8A6B] disabled:opacity-45 transition-colors"
               >

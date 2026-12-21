@@ -135,13 +135,41 @@ def autotrim_box(in_png: str, x: int = 0, y: int = 0, w: int = 0, h: int = 0):
             "ph": ih
         }))
 
+def crop_captioned_figure(pdf_path, page_num, number, output):
+    """Only accept a caption bracketed by rules and a bounded illustration."""
+    import re
+    with pymupdf.open(pdf_path) as doc:
+        page = doc[page_num - 1]
+        blocks = page.get_text("blocks")
+        caption = next((b for b in blocks if re.match(
+            r"^\s*Fig(?:ure)?\.?\s*" + re.escape(number) + r"(?![\d.]\d)", b[4], re.I)), None)
+        if caption is None:
+            return
+        rules = [d["rect"] for d in page.get_drawings()
+                 if d["rect"].width > page.rect.width * .38 and d["rect"].height < 4]
+        top = max((r for r in rules if 0 <= caption[1]-r.y0 <= 15), key=lambda r:r.y0, default=None)
+        if top is None:
+            return
+        bottom = min((r for r in rules if r.y0 > caption[3]+32 and
+                      abs(r.x0-top.x0)<4 and abs(r.x1-top.x1)<4), key=lambda r:r.y0, default=None)
+        if bottom is None or bottom.y1-top.y0 > page.rect.height*.72:
+            return
+        if any(len(b[4].strip()) > 220 and caption[3]<b[1]<bottom.y0 for b in blocks):
+            return
+        box = pymupdf.Rect(top.x0-4, top.y0-4, bottom.x1+4, bottom.y1+4)
+        pix = page.get_pixmap(clip=box, dpi=200)
+        pix.save(output)
+        print(json.dumps({"width":pix.width, "height":pix.height}))
+
 def main():
     if len(sys.argv) < 2:
         print("Usage: pdfHelper.py <render|crop|crop_rect|dims|brightness|trim> ...")
         sys.exit(1)
         
     cmd = sys.argv[1]
-    if cmd == "dims":
+    if cmd == "figure":
+        crop_captioned_figure(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])
+    elif cmd == "dims":
         get_dimensions(sys.argv[2])
     elif cmd == "brightness":
         get_mean_brightness(sys.argv[2])

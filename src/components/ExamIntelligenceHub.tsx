@@ -2,6 +2,7 @@ import React, { useState } from 'react';
 import { useCampus } from '../context/CampusContext';
 import { PyqExplorerView } from './exam-intelligence/PyqExplorerView';
 import { SchemeEvaluationView } from './exam-intelligence/SchemeEvaluationView';
+import { AnswerEvaluatorView } from './exam-intelligence/AnswerEvaluatorView';
 import { ExamPrepPlannerView } from './exam-intelligence/ExamPrepPlannerView';
 import {
   SubjectExamIntelligenceWorkspace,
@@ -15,6 +16,7 @@ export type ExamIntelligenceTabId =
   | 'exam-analytics'
   | 'exam-important'
   | 'exam-schemes'
+  | 'exam-evaluator'
   | 'exam-generator'
   | 'exam-planner';
 
@@ -92,6 +94,7 @@ export const ExamIntelligenceHub: React.FC<ExamIntelligenceHubProps> = ({
         />
       )}
 
+      {activePage === 'exam-evaluator' && <AnswerEvaluatorView initialCode={selectedSubjectCode} />}
       {activePage === 'exam-schemes' && (
         <SchemeEvaluationView
           schemes={examData.evaluationSchemes}

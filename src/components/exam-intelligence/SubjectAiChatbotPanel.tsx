@@ -121,6 +121,16 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
   const [loadingInventory, setLoadingInventory] = useState(true);
   const [inventoryError, setInventoryError] = useState<string | null>(null);
   const [resourcesExpanded, setResourcesExpanded] = useState(false);
+  const [removed,setRemoved] = useState<Record<string,string[]>>({});
+  const excluded = removed[normalizedCode] || [];
+  const sources = inventory ? [
+    ...inventory.schemes.map(s=>({...s,title:'Scheme · '+s.examSession+' · '+s.indexedQuestions+' indexed questions'})),
+    ...inventory.textbooks,...inventory.lectureNotes
+  ] : [];
+  function toggleSource(id:string) {
+    if (preferredTextbookId===id) setPreferredTextbookId('');
+    setRemoved(prev=>({...prev,[normalizedCode]:excluded.includes(id) ? excluded.filter(x=>x!==id) : [...excluded,id]}));
+  }
 
   const [mode, setMode] = useState<SubjectChatbotAnswerMode>('combined');
   const [requestedMarks, setRequestedMarks] = useState<number | null>(null);
@@ -147,6 +157,49 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
 
   const messagesEndRef = useRef<HTMLDivElement | null>(null);
   const messages = threadsBySubject[normalizedCode] || [];
+  const [exporting,setExporting] = useState(false);
+  async function downloadChat(rows:SubjectChatMessage[],format:string) {
+    setExporting(true);
+    try {
+      const data = rows.map(m=>{
+        const a=m.answer;
+        const text = a ? [a.answerFormatLabel,a.statusNotice,
+          a.composedAnswer || a.sections.map(s=>[
+            '## '+s.heading,s.sourceTag,
+            ...s.bullets.flatMap(b=>['- '+(b.lead ? '**'+b.lead+'** — ' : '')+b.text,b.expansion]),
+            ...(s.comparisonRows||[]).map(r=>[r.aspect,r.left,r.right].join(' | '))
+          ].filter(Boolean).join('\n')).join('\n\n'),
+          a.diagramFallbackNotice,
+          ...a.citations.map(c=>'[S'+c.index+'] '+c.title+' — '+c.subtitle)
+        ].filter(Boolean).join('\n\n') : m.text;
+        return {id:m.id,role:m.role,text,createdAt:m.createdAt,chatDiagrams:a?.diagrams};
+      });
+      let blob:Blob;
+      if (format==='pdf') {
+        const {createAnswerPdf}=await import('../../lib/answerPdf');
+        const result=await createAnswerPdf({id:'subject:'+normalizedCode,subjectCode:normalizedCode,
+          title:inventory?.subjectName || subjectName || normalizedCode},data);
+        blob=new Blob([new Uint8Array(result.bytes)],{type:'application/pdf'});
+        if(result.missingFigures) onToast('Some diagrams could not be included. Check the page references.');
+      } else {
+        const text=data.map(m=>(m.role==='user'?'# Question':'# Answer')+'\n\n'+m.text).join('\n\n');
+        blob=new Blob([format==='txt'?text.replace(/^#+ /gm,'').replaceAll('**',''):text],{type:'text/plain;charset=utf-8'});
+      }
+      const link=document.createElement('a');
+      link.href=URL.createObjectURL(blob);
+      link.download=normalizedCode+'-Super-Intelligence-'+Date.now()+'.'+format;
+      link.click();
+      setTimeout(()=>URL.revokeObjectURL(link.href),30000);
+    } catch { onToast('Could not export this chat. Try a text download.'); }
+    finally { setExporting(false); }
+  }
+  function downloads(rows:SubjectChatMessage[],label:string) {
+    return <select aria-label={label} value="" disabled={exporting || sending} className="max-w-full rounded border border-stone-400/40 bg-transparent p-1.5 text-xs"
+      onChange={e=>void downloadChat(rows,e.target.value)}>
+      <option value="" disabled>{exporting?'Preparing…':label}</option>
+      <option value="pdf">PDF with diagrams</option><option value="txt">Plain text</option><option value="md">Markdown</option>
+    </select>;
+  }
 
   const loadInventory = useCallback(
     async (code: string, options?: { silent?: boolean }) => {
@@ -426,6 +479,7 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
               requestedMarks: activeMarks,
               userId: currentUser?.id,
               preferredTextbookId: preferredTextbookId || null,
+              excludedSourceIds:excluded,
               userScreenshotBase64: attachedScreenshotBase64 || undefined,
             }),
           }
@@ -475,7 +529,7 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
         setSending(false);
       }
     },
-    [currentUser?.id, mode, normalizedCode, onToast, preferredTextbookId, requestedMarks, sending]
+    [currentUser?.id, mode, normalizedCode, onToast, preferredTextbookId, requestedMarks, sending, removed, attachedScreenshotBase64]
   );
 
   const handleCopyAnswer = async (msgId: string, text: string) => {
@@ -713,6 +767,7 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
             <ZoomIn className="h-3 w-3" />
             Zoom Diagram
           </button>
+          <a download={'diagram-p'+diag.pdfPage+'.'+diag.imageUrl.split('.').pop()} href={diag.imageUrl} className="text-xs underline">Download diagram</a>
           {diag.sourcePdfUrl && (
             <button
               type="button"
@@ -732,6 +787,7 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
   const renderCitationsGrid = (citations: SubjectChatCitation[], itemBgClass: string) => (
     <div className="grid gap-2 sm:grid-cols-2">
       {citations.map((cit) => (
+        <div key={cit.id} className="flex min-w-0 flex-col gap-1">
         <button
           key={cit.id}
           type="button"
@@ -755,6 +811,13 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
             {cit.subtitle}
           </p>
         </button>
+        <div className="flex flex-wrap gap-3 px-2 text-xs underline">
+          {cit.pdfUrl && <a href={appendViewerQuery(cit.pdfUrl,currentUser?.id)} download={cit.downloadFileName || 'source.pdf'}>Download source PDF</a>}
+          {sources.filter(s=>s.pdfUrl && s.pdfUrl===cit.pdfUrl).map(s=><button key={s.id} type="button" onClick={()=>toggleSource(s.id)}>
+            {excluded.includes(s.id)?'Restore source':'Exclude from next answers'}
+          </button>)}
+        </div>
+        </div>
       ))}
     </div>
   );
@@ -816,13 +879,14 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
               className="inline-flex items-center gap-1.5 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-1.5 text-xs font-medium hover:bg-[#EFECE5] dark:hover:bg-[#1D2025]"
             >
               <Layers className="h-3.5 w-3.5 text-[#1B5E4B] dark:text-[#34A07D]" />
-              <span>{resourcesExpanded ? 'Hide Resources' : 'Subject Resources'}</span>
+              <span>{resourcesExpanded ? 'Hide Resources' : 'Subject Resources'}{excluded.length ? ' · '+excluded.length+' excluded':''}</span>
               {resourcesExpanded ? (
                 <ChevronUp className="h-3.5 w-3.5" />
               ) : (
                 <ChevronDown className="h-3.5 w-3.5" />
               )}
             </button>
+            {messages.some(m=>m.answer) && downloads(messages,'Download full chat')}
             {messages.length > 0 && (
               <button
                 type="button"
@@ -914,6 +978,14 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
             className="grid gap-4 border-t border-[#E5E2DC] dark:border-[#26292E] pt-4 lg:grid-cols-2 text-xs"
           >
             {/* Category A: Official VTU Schemes of Evaluation */}
+            <div className="space-y-2 lg:col-span-2">
+              <strong>Sources for this chat</strong>
+              <p>Uncheck a source to leave it out of future answers. Regenerate to update an earlier answer. Files stay in your library.</p>
+              {sources.map(s=><div key={s.id} className="flex items-center justify-between gap-2">
+                <label className="flex items-center gap-2"><input type="checkbox" checked={!excluded.includes(s.id)} onChange={()=>toggleSource(s.id)}/>{s.title}</label>
+                {s.pdfUrl && <a className="shrink-0 underline" href={appendViewerQuery(s.pdfUrl,currentUser?.id)} download={s.downloadFileName}>Download PDF</a>}
+              </div>)}
+            </div>
             <div className="space-y-2">
               <h3 className="font-semibold text-[#1B5E4B] dark:text-[#34A07D] flex items-center gap-1.5">
                 <FileCheck2 className="h-3.5 w-3.5" />
@@ -1306,14 +1378,14 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
                 >
                   <option value="">Auto (All Available)</option>
                   {inventory.officialTextbooks
-                    .filter((t) => t.processingStatus === 'ready')
+                    .filter((t) => t.processingStatus === 'ready' && !excluded.includes(t.id))
                     .map((t) => (
                       <option key={t.id} value={t.id}>
                         Official: {t.title}
                       </option>
                     ))}
                   {inventory.studentTextbooks
-                    .filter((t) => t.processingStatus === 'ready')
+                    .filter((t) => t.processingStatus === 'ready' && !excluded.includes(t.id))
                     .map((t) => (
                       <option key={t.id} value={t.id}>
                         My Book: {t.title}
@@ -1461,7 +1533,8 @@ export const SubjectAiChatbotPanel: React.FC<SubjectAiChatbotPanelProps> = ({
                       </h3>
                     </div>
 
-                    <div className="flex items-center gap-1.5 shrink-0">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      {downloads(messages.slice(Math.max(0,idx-1),idx+1),'Download answer')}
                       <button
                         type="button"
                         onClick={() =>

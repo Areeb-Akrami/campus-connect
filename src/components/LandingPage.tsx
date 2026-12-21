@@ -84,6 +84,9 @@ export const LandingPage: React.FC = () => {
               Architecture
             </a>
           </nav>
+          {import.meta.env.PROD && <form method="post" action="/_lock">
+            <button type="submit" className="text-xs font-semibold underline">Lock workspace</button>
+          </form>}
 
           <button
             type="button"

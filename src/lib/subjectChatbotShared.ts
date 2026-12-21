@@ -1,6 +1,7 @@
 import type { SubjectUploadedResource } from '../types/campus';
 
 export const STOP_WORDS = new Set([
+  'draw','each','sketch','labelled','labeled','show','every','list','points','evaluation','scheme',
   'a', 'an', 'the', 'is', 'are', 'was', 'were', 'be', 'been', 'being',
   'in', 'on', 'at', 'to', 'for', 'of', 'with', 'by', 'from', 'as', 'into',
   'about', 'along', 'and', 'or', 'but', 'if', 'then', 'than', 'that', 'this',

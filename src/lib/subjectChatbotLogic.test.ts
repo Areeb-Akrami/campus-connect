@@ -365,6 +365,35 @@ test('diagram selection and scheme matching maintain strict BCS502 subject isola
   );
 });
 
+test('IPv6 questions require the matching protocol, reject full pages and keep official marks separate', () => {
+  const query = 'Draw the IPv6 header and explain each field (8 Marks)';
+  const parsed = parseStudentQuery(query);
+  assert.equal(parsed.asksForDiagram,true);
+  const entry = {...SAMPLE_SCHEME_ENTRIES[0],subjectCode:'BCS502', totalMarks:6,
+    questionText:'Explain IPv6 packet format in detail.',diagram:undefined,
+    questionNumber:'Q6(a)',marksBreakdown:'Diagram: 3, Explanation: 3',
+    officialPoints:['Show IPv6 header','Explain the fields'],keywords:['ipv6','packet']};
+  const answer = buildGroundedSubjectAnswer({subjectCode:'BCS502',subjectName:'Computer Networks',
+    query,mode:'combined',schemeEntries:[entry],uploadedResources:[],pyqQuestions:[],allDiagrams:[]});
+  assert.equal(answer.matchedScheme?.totalMarks,6);
+  assert.equal(answer.targetMarks,8);
+  assert.match(answer.statusNotice || '',/study adaptation/);
+  assert.equal(matchSchemeEntries(parseStudentQuery('Draw IPv4 packet format'),[entry],'BCS502').length,0);
+  const full={...CLEANROOM_TEXTBOOK_DIAGRAM,subjectCode:'BCS502',isFullPageFallback:true,
+    title:'IPv6 packet',caption:'IPv6 header',keywords:['ipv6','header']};
+  const other={...full,imageUrl:'/unrelated',isFullPageFallback:false,title:'Packet switching',caption:'A packet-switched network'};
+  assert.equal(selectRelevantOriginalDiagrams(parsed,'BCS502',null,[full,other],'combined').length,0);
+});
+
+test('a question number reused between exam sessions requires clarification',()=>{
+  const first=SAMPLE_SCHEME_ENTRIES[0];
+  const second={...first,examSession:'Dec 2024',questionText:'Explain a different topic.'};
+  const answer=buildGroundedSubjectAnswer({subjectCode:'BCS501',subjectName:'Software Engineering',
+    query:'Q2(b)',mode:'combined',schemeEntries:[first,second],uploadedResources:[],pyqQuestions:[],allDiagrams:[]});
+  assert.equal(answer.matchedScheme,null);
+  assert.match(answer.statusNotice || '',/Several schemes/);
+});
+
 test('safe HTML/non-JSON API response parser never throws raw SyntaxError on HTML proxy errors', () => {
   const html413 = parseApiResponseText({
     ok: false,
