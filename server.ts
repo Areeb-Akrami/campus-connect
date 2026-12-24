@@ -1942,6 +1942,18 @@ export async function startServer() {
     const resolvedTitle =
       params.title || params.fileName.replace(/\.pdf$/i, '').replace(/[_-]+/g, ' ').trim();
 
+    const lowMemoryMode =
+      process.env.LOW_MEMORY_MODE === '1' ||
+      process.env.RENDER === 'true' ||
+      process.env.SKIP_SYNC_DIAGRAM_EXTRACTION === '1';
+    const logMem = (stage: string) => {
+      const m = process.memoryUsage();
+      console.log(
+        `[Upload ${params.fileName}] ${stage} | rss=${Math.round(m.rss / 1048576)}MB heap=${Math.round(m.heapUsed / 1048576)}MB`
+      );
+    };
+    logMem('extract_start');
+
     const extracted = await extractPdfPagesWithOcr(params.buffer, {
       fileName: params.fileName,
       mimeType: params.mimeType,
@@ -1949,7 +1961,9 @@ export async function startServer() {
       printedPageOffset: params.printedPageOffset,
       geminiClient: getGeminiClient(),
       model: state.settings.generationModel || 'gemini-4-hydrogen',
+      ...(lowMemoryMode ? { maxInlineOcrPages: 2 } : {}),
     });
+    logMem(`extract_done pages=${extracted.totalPages} ocr=${extracted.ocrPages} failed=${extracted.failedPages.length}`);
 
     const subject = state.subjects.find((s) => s.id === params.subjectId) || state.subjects[0];
     const docId = `doc-${Date.now()}`;
@@ -1962,10 +1976,6 @@ export async function startServer() {
     );
 
     // Automatically extract original diagrams from candidate pages (skipped synchronously in low-memory/Render mode; extracted on-demand per query)
-    const lowMemoryMode =
-      process.env.LOW_MEMORY_MODE === '1' ||
-      process.env.RENDER === 'true' ||
-      process.env.SKIP_SYNC_DIAGRAM_EXTRACTION === '1';
     const targetDiagramPages = lowMemoryMode ? [] : extracted.diagramCandidatePages.slice(0, 12);
     const storedPdfPath = path.join(UPLOADS_DIR, `${docId}.pdf`);
     let extractedFigures: AcademicDocument['figures'] = [];
@@ -2040,27 +2050,31 @@ export async function startServer() {
       'DOCUMENT_PDF_INDEXED',
       `${newDoc.title} (${params.fileName}, ${extracted.totalPages} pages, ${chunks.length} chunks, ${extractedFigures.length} original figures, SHA-256 ${sha256.slice(0, 12)})`
     );
+    logMem(`persist_start chunks=${chunks.length}`);
     persistState();
+    logMem('persist_queued');
 
     // Automatically OCR any remaining scanned pages in the background right after upload,
     // index vectors into Qdrant + local 384-dim vector store, extract candidate diagrams,
     // and auto-generate the Study Pack (Summary, Glossary & Quiz)
-    void upsertDocumentChunksToQdrant({
-      documentId: docId,
-      subjectCode: subject.code,
-      chunks,
-      geminiClient: getGeminiClient(),
-    }).catch(() => undefined);
+    if (!lowMemoryMode) {
+      void upsertDocumentChunksToQdrant({
+        documentId: docId,
+        subjectCode: subject.code,
+        chunks,
+        geminiClient: getGeminiClient(),
+      }).catch(() => undefined);
 
-    if (extracted.failedPages.length > 0 && getGeminiClient()) {
-      void ensureDocumentOcrProcessed(docId).then(async () => {
-        await ensureDocumentStudyPackGenerated(docId);
-        await ensureDocumentDiagramsExtracted(docId);
-      });
-    } else {
-      void ensureDocumentStudyPackGenerated(docId);
-      if (extracted.diagramCandidatePages.length > 12) {
-        void ensureDocumentDiagramsExtracted(docId);
+      if (extracted.failedPages.length > 0 && getGeminiClient()) {
+        void ensureDocumentOcrProcessed(docId).then(async () => {
+          await ensureDocumentStudyPackGenerated(docId);
+          await ensureDocumentDiagramsExtracted(docId);
+        });
+      } else {
+        void ensureDocumentStudyPackGenerated(docId);
+        if (extracted.diagramCandidatePages.length > 12) {
+          void ensureDocumentDiagramsExtracted(docId);
+        }
       }
     }
 
