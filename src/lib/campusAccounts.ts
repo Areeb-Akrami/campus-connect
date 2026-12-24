@@ -4,6 +4,7 @@ import { promisify } from 'node:util';
 import type { Express, Response } from 'express';
 import type { CampusStateSnapshot, UserProfile } from '../types/campus';
 import { canAccessDocument } from './learningLogic';
+import { enrollNeonAccount, getNeonAccount, hasNeonAccount, isNeonConfigured } from './neonDb';
 
 const derive = promisify(scrypt);
 export class CampusAccounts {
@@ -18,13 +19,28 @@ export class CampusAccounts {
   save(state:CampusStateSnapshot){
     this.db.prepare('INSERT OR REPLACE INTO snapshot VALUES (1,?)').run(JSON.stringify(state));
   }
+  async hasAccount(id:string){
+    if(isNeonConfigured()){
+      try { if(await hasNeonAccount(id)) return true; } catch { /* fall back to local sqlite */ }
+    }
+    return !!this.db.prepare('SELECT id FROM accounts WHERE id=?').get(id);
+  }
   async enroll(id:string,password:string){
     const salt=randomBytes(16).toString('hex');
     const hash=await derive(password,salt,64) as Buffer;
-    this.db.prepare('INSERT INTO accounts VALUES (?,?,?)').run(id,salt,hash);
+    this.db.prepare('INSERT OR REPLACE INTO accounts VALUES (?,?,?)').run(id,salt,hash);
+    if(isNeonConfigured()){
+      await enrollNeonAccount(id,salt,hash);
+    }
   }
   async verify(id:string,password:string){
-    const row=this.db.prepare('SELECT salt,verifier FROM accounts WHERE id=?').get(id);
+    let row=this.db.prepare('SELECT salt,verifier FROM accounts WHERE id=?').get(id) as {salt:string;verifier:Uint8Array}|undefined;
+    if(!row && isNeonConfigured()){
+      try {
+        const neonRow=await getNeonAccount(id);
+        if(neonRow) row={salt:neonRow.salt,verifier:neonRow.verifier};
+      } catch { /* fall through */ }
+    }
     const hash=await derive(password,String(row?.salt || 'missing'),64) as Buffer;
     return !!row && timingSafeEqual(hash,row.verifier as Uint8Array);
   }
@@ -45,7 +61,7 @@ export function visibleState(state:CampusStateSnapshot,user:UserProfile):CampusS
 export async function protectAccounts(app:Express,store:CampusAccounts,state:CampusStateSnapshot) {
   const admin=state.users.find(u=>u.role==='admin' && u.status==='active');
   if(!admin) throw Error('Missing campus administrator');
-  if(!store.db.prepare('SELECT id FROM accounts WHERE id=?').get(admin.id)){
+  if(!await store.hasAccount(admin.id)){
     const pw=process.env.CAMPUS_ADMIN_PASSWORD;
     if(!pw || pw.trim().length<20 || pw===process.env.CAMPUS_ACCESS_PASSWORD) throw Error('Set a separate CAMPUS_ADMIN_PASSWORD of at least 20 characters.');
     await store.enroll(admin.id,pw);
