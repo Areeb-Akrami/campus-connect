@@ -34,6 +34,13 @@ interface LocalVectorRecord {
   chunk: DocumentChunk;
 }
 
+interface CachedVectorFile {
+  sig: string;
+  records: LocalVectorRecord[];
+}
+
+const localVectorCache = new Map<string, CachedVectorFile>();
+
 export function getQdrantConfig(): QdrantConfig {
   const rawUrl = (process.env.QDRANT_URL || '').trim().replace(/\/+$/, '');
   const rawKey = (process.env.QDRANT_API_KEY || '').trim();
@@ -307,6 +314,80 @@ function getLocalVectorPath(documentId: string): string | null {
 }
 
 /**
+ * Ensures a fast local 384-dim cosine vector cache exists for `documentId`
+ * without blocking on hundreds of remote embedding API requests for large books.
+ */
+export function ensureLocalVectorIndex(params: {
+  documentId: string;
+  subjectCode: string;
+  chunks: DocumentChunk[];
+}): { built: boolean; count: number } {
+  if (params.chunks.length === 0) return { built: false, count: 0 };
+  const vecPath = getLocalVectorPath(params.documentId);
+  if (!vecPath) return { built: false, count: 0 };
+
+  try {
+    if (fs.existsSync(vecPath)) {
+      const stat = fs.statSync(vecPath);
+      const cached = localVectorCache.get(params.documentId);
+      const sig = `${stat.mtimeMs}:${stat.size}`;
+      if (cached && cached.sig === sig && cached.records.length === params.chunks.length) {
+        return { built: false, count: cached.records.length };
+      }
+      // Peek cached count if not in memory yet
+      const raw = JSON.parse(fs.readFileSync(vecPath, 'utf-8')) as {
+        records?: LocalVectorRecord[];
+      };
+      const existing = raw.records || [];
+      if (existing.length === params.chunks.length) {
+        if (localVectorCache.size > 6) {
+          const oldest = localVectorCache.keys().next().value;
+          if (oldest) localVectorCache.delete(oldest);
+        }
+        localVectorCache.set(params.documentId, { sig, records: existing });
+        return { built: false, count: existing.length };
+      }
+    }
+
+    fs.mkdirSync(VECTORS_DIR, { recursive: true });
+    const modelVersion = 'local-fnv1a-384:v1';
+    const records: LocalVectorRecord[] = params.chunks.map((chunk) => ({
+      pointId: chunkIdToUuid(chunk.chunkId),
+      vector: computeDeterministic384Embedding(
+        `${chunk.heading}\n${chunk.chapter}\n${chunk.text}`,
+        DEFAULT_VECTOR_DIM
+      ),
+      chunk: { ...chunk, embeddingModelVersion: modelVersion },
+    }));
+
+    fs.writeFileSync(
+      vecPath,
+      JSON.stringify({
+        documentId: params.documentId,
+        subjectCode: params.subjectCode,
+        modelVersion,
+        updatedAt: new Date().toISOString(),
+        records,
+      }),
+      'utf-8'
+    );
+    const stat = fs.statSync(vecPath);
+    if (localVectorCache.size > 6) {
+      const oldest = localVectorCache.keys().next().value;
+      if (oldest) localVectorCache.delete(oldest);
+    }
+    localVectorCache.set(params.documentId, {
+      sig: `${stat.mtimeMs}:${stat.size}`,
+      records,
+    });
+    return { built: true, count: records.length };
+  } catch (err) {
+    console.warn('Local vector cache ensure warning:', err);
+    return { built: false, count: 0 };
+  }
+}
+
+/**
  * Generates 384-dim embeddings for document/slide chunks, caches them in `.data/vectors/`,
  * and upserts them into Qdrant when `QDRANT_URL` is available.
  */
@@ -447,15 +528,28 @@ export async function searchDocumentVectors(params: {
     }
   }
 
-  // Local vector cache cosine fallback
+  // Local vector cache cosine fallback (in-memory cached by mtime+size)
   const vecPath = getLocalVectorPath(params.documentId);
   if (!vecPath || !fs.existsSync(vecPath)) return [];
 
   try {
-    const raw = JSON.parse(fs.readFileSync(vecPath, 'utf-8')) as {
-      records?: LocalVectorRecord[];
-    };
-    const records = raw.records || [];
+    const stat = fs.statSync(vecPath);
+    const sig = `${stat.mtimeMs}:${stat.size}`;
+    let records: LocalVectorRecord[];
+    const cached = localVectorCache.get(params.documentId);
+    if (cached && cached.sig === sig) {
+      records = cached.records;
+    } else {
+      const raw = JSON.parse(fs.readFileSync(vecPath, 'utf-8')) as {
+        records?: LocalVectorRecord[];
+      };
+      records = raw.records || [];
+      if (localVectorCache.size > 6) {
+        const oldest = localVectorCache.keys().next().value;
+        if (oldest) localVectorCache.delete(oldest);
+      }
+      localVectorCache.set(params.documentId, { sig, records });
+    }
     return records
       .map((rec) => ({
         chunk: rec.chunk,

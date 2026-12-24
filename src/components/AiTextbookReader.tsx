@@ -405,9 +405,20 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
     request.current = controller;
     const history = messages.slice(-16).flatMap((reply, index, recent) => {
       const previous = recent[index - 1];
-      return previous?.role === 'user' && reply.id.startsWith('ai-')
-        ? [{ question: previous.text.slice(0, 400), answer: reply.text.slice(0, 1000) }]
-        : [];
+      if (previous?.role !== 'user' || !reply.id.startsWith('ai-')) return [];
+      const citedPages = Array.from(
+        new Set([
+          ...(reply.citations?.map((c) => c.pdfPage) || []),
+          ...(reply.figures?.map((f) => f.pdfPage) || []),
+        ])
+      ).slice(0, 12);
+      return [
+        {
+          question: previous.text.slice(0, 400),
+          answer: reply.text.slice(0, 1200),
+          ...(citedPages.length > 0 ? { citedPages } : {}),
+        },
+      ];
     });
 
     const chosenMode = tutor ? 'tutor' : overrideMode || generatorMode;
@@ -482,12 +493,35 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
         else void voice.play(assistantMsg.id, assistantMsg.text);
       } else if (tutor && autoplay.current) voice.play(assistantMsg.id, assistantMsg.text);
 
-      // Automatically align highlighted passage if exact page was resolved
-      if (data.citations?.[0]) {
-        setActivePdfPage(data.citations[0].pdfPage);
-        setHighlightedPassageId(data.citations[0].passageId);
-      } else if (data.figures?.[0]) {
-        setActivePdfPage(data.figures[0].pdfPage);
+      // Automatically open the resolved textbook page and highlight the cited passage or figure
+      const targetPage =
+        (Number.isInteger(data.targetPdfPage) && data.targetPdfPage >= 1 ? data.targetPdfPage : undefined) ??
+        data.citations?.[0]?.pdfPage ??
+        data.figures?.[0]?.pdfPage;
+      if (targetPage) {
+        setActivePdfPage(targetPage);
+        const primaryCitation =
+          data.citations?.find((c: RagCitation) => c.pdfPage === targetPage) || data.citations?.[0];
+        const primaryFigure = data.figures?.find((f: { pdfPage?: number }) => f.pdfPage === targetPage);
+        if (primaryCitation) {
+          setHighlightedPassageId(primaryCitation.passageId);
+        }
+        if (primaryFigure?.bbox) {
+          setActiveHighlight({
+            pdfPage: primaryFigure.pdfPage || targetPage,
+            bbox: primaryFigure.bbox,
+            label: primaryFigure.caption || 'Cited figure',
+          });
+        } else if (primaryCitation) {
+          setActiveHighlight({
+            pdfPage: primaryCitation.pdfPage,
+            querySnippet: primaryCitation.excerpt || primaryCitation.heading,
+            heading: primaryCitation.heading,
+            label: 'Cited text',
+          });
+        } else {
+          setActiveHighlight(null);
+        }
       }
     } catch {
       if (controller.signal.aborted) return;

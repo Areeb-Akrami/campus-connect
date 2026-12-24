@@ -13,4 +13,4 @@ ENV NODE_ENV=production PORT=3000
 USER node
 VOLUME ["/app/.data"]
 EXPOSE 3000
-CMD ["node","--import","tsx","production.ts"]
+CMD ["node","--max-old-space-size=320","--import","tsx","production.ts"]

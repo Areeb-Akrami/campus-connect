@@ -459,13 +459,49 @@ export function synthesizeLocalAnswer(params: {
   const isVtu = isVtuAnswer ? false : (params.isVtuExam ?? isVtuExamPredictionRequest(query, mode));
 
   if (mode === 'tutor' && !isVtuAnswer && !isVtu) {
-    const source = chunks[0];
-    if (!source) return "I couldn't find a matching passage. Can you give me a page number or a key term?";
-    const points = extractKeySentences(source.text, 2);
-    return [
-      `Here's what I found under **${source.heading}**. ${points.join(' ')} ${formatChunkCitation(source)}`,
-      figures[0] ? `[[TEXTBOOK_FIGURE:${figures[0].id}]]` : '',
-    ].filter(Boolean).join('\n\n');
+    if (chunks.length === 0) {
+      return "I couldn't find a matching passage for that in the uploaded textbook. Try asking with a specific topic name, figure number, or PDF page.";
+    }
+    const topicTitle = resolveTopicTitle(query, chunks[0]);
+    const selected: DocumentChunk[] = [];
+    const seenHeadings = new Set<string>();
+    for (const ch of chunks) {
+      if (selected.length >= 5) break;
+      const key = `${ch.pdfPage}:${ch.heading.slice(0, 48).toLowerCase()}`;
+      if (seenHeadings.has(key)) continue;
+      seenHeadings.add(key);
+      selected.push(ch);
+    }
+
+    const lines: string[] = [
+      `Let's walk through **${topicTitle}** using your textbook (${docTitle}), starting from PDF p.${selected[0].pdfPage}:`,
+      '',
+    ];
+
+    selected.forEach((ch, idx) => {
+      const pts = extractKeySentences(ch.text, ch.contentType === 'diagram' ? 2 : 3);
+      const label = ch.heading && ch.heading.trim().length > 2 ? ch.heading.trim() : `Key Point ${idx + 1}`;
+      lines.push(`**${idx + 1}. ${label}** ${formatChunkCitation(ch)}`);
+      if (pts.length > 0) lines.push(pts.join(' '));
+      const matchingFig = figures.find((f) => f.pdfPage === ch.pdfPage);
+      if (matchingFig && !lines.some((l) => l.includes(`[[TEXTBOOK_FIGURE:${matchingFig.id}]]`))) {
+        lines.push('', `[[TEXTBOOK_FIGURE:${matchingFig.id}]]`);
+      }
+      lines.push('');
+    });
+
+    for (const fig of figures) {
+      if (!lines.some((l) => l.includes(`[[TEXTBOOK_FIGURE:${fig.id}]]`))) {
+        lines.push(`[[TEXTBOOK_FIGURE:${fig.id}]]`);
+        if (fig.description) {
+          lines.push(`*Diagram walkthrough:* ${fig.description} [PDF p.${fig.pdfPage}]`);
+        }
+        lines.push('');
+      }
+    }
+
+    lines.push("Would you like me to go deeper into any one of these concepts or work through an example?");
+    return lines.join('\n').trim();
   }
 
   if (isVtuAnswer) {

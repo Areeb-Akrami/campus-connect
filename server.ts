@@ -1,4 +1,5 @@
 import 'dotenv/config';
+import {gzipSync} from 'node:zlib';
 import { CampusAccounts, protectAccounts, visibleState } from './src/lib/campusAccounts.ts';
 import { randomUUID } from 'node:crypto';
 import express from 'express';
@@ -24,11 +25,14 @@ import {
   isConversationalQuery,
   generateConversationalResponse,
   tutorContext,
-  needsTextbook,
+  shouldUseTextbookForTutor,
 } from './src/lib/conversationalHelper.ts';
 import {
   chunkDocumentPages,
   formatEvidenceBlock,
+  getAdditionalTopicChunks,
+  parseRagQuery,
+  resolveActiveTopicFromPage,
   retrieveEvidence,
   verifyCitations,
 } from './src/lib/ragEngine.ts';
@@ -52,10 +56,28 @@ import {
 import {
   checkQdrantHealth,
   deleteDocumentVectors,
+  ensureLocalVectorIndex,
   getQdrantConfig,
   searchDocumentVectors,
   upsertDocumentChunksToQdrant,
 } from './src/lib/qdrantVectorStore.ts';
+import {
+  checkNeonHealth,
+  closeNeonPool,
+  getNeonSyncStatus,
+  initNeonSchema,
+  isNeonConfigured,
+  loadSnapshotFromNeon,
+  saveSnapshotToNeonNow,
+  scheduleNeonSnapshotSave,
+} from './src/lib/neonDb.ts';
+import {
+  deleteObjectAsset,
+  getObjectSignedUrl,
+  getObjectStorageStatus,
+  isS3Configured,
+  putObjectAsset,
+} from './src/lib/objectStorage.ts';
 import {
   attachExtractedFiguresToPages,
   extractFiguresForDocumentPages,
@@ -143,7 +165,8 @@ import type {
 } from './src/types/campus.ts';
 
 const PORT = Number(process.env.PORT || 3000);
-const DATA_DIR = path.resolve(process.cwd(), '.data');
+const phoneDemo = process.env.CAMPUS_PHONE_DEMO === '1' && process.env.NODE_ENV !== 'production';
+const DATA_DIR = path.resolve(process.cwd(), phoneDemo ? '.data/phone-demo' : '.data');
 const DATA_FILE = path.join(DATA_DIR, 'campusconnect.json');
 const UPLOADS_DIR = path.join(DATA_DIR, 'uploads');
 const TMP_UPLOADS_DIR = path.join(DATA_DIR, 'tmp-uploads');
@@ -294,8 +317,25 @@ function persistDocumentArtifacts(
     const targetPdfPath = path.join(UPLOADS_DIR, `${docId}.pdf`);
     if (pdfSource instanceof Buffer) {
       fs.writeFileSync(targetPdfPath, pdfSource);
+      void putObjectAsset({
+        key: `documents/${docId}.pdf`,
+        body: pdfSource,
+        contentType: 'application/pdf',
+        localPath: targetPdfPath,
+      }).catch((err) => console.warn('Object storage PDF upload warning:', err));
     } else if (pdfSource && 'sourcePath' in pdfSource && fs.existsSync(pdfSource.sourcePath)) {
       fs.renameSync(pdfSource.sourcePath, targetPdfPath);
+      try {
+        const pdfBytes = fs.readFileSync(targetPdfPath);
+        void putObjectAsset({
+          key: `documents/${docId}.pdf`,
+          body: pdfBytes,
+          contentType: 'application/pdf',
+          localPath: targetPdfPath,
+        }).catch((err) => console.warn('Object storage PDF upload warning:', err));
+      } catch (err) {
+        console.warn('Unable to queue PDF for object storage:', err);
+      }
     }
     fs.writeFileSync(
       path.join(CHUNKS_DIR, `${docId}.json`),
@@ -328,6 +368,34 @@ function removeDocumentArtifacts(docId: string): void {
     }
   }
   removeDocumentFiguresDir(docId);
+  void deleteObjectAsset({ key: `documents/${docId}.pdf` }).catch(() => undefined);
+}
+
+function sanitizeLoadedState(parsed: CampusStateSnapshot): CampusStateSnapshot {
+  // Purge any legacy unverified TOC/cover/logo/whole-page figures on load
+  for (const doc of parsed.documents) {
+    if (Array.isArray(doc.figures) && doc.figures.length > 0) {
+      doc.figures = sanitizeDocumentFigures(doc.figures, doc.id);
+    }
+  }
+  // Hydrate Exam Intelligence dataset seamlessly for pre-existing local snapshots
+  if (!parsed.examIntelligence || !Array.isArray(parsed.examIntelligence.pyqPapers)) {
+    parsed.examIntelligence = createInitialExamIntelligenceState();
+  }
+  // Ensure Doubt Exchange remains anonymous for all student posts and replies
+  if (Array.isArray(parsed.doubts)) {
+    for (const d of parsed.doubts) {
+      d.authorName = 'Anonymous Student';
+      if (Array.isArray(d.replies)) {
+        for (const rep of d.replies) {
+          if (rep.authorRole !== 'teacher' && rep.authorRole !== 'admin') {
+            rep.authorName = 'Anonymous Student';
+          }
+        }
+      }
+    }
+  }
+  return parsed;
 }
 
 const hosted=process.env.NODE_ENV==='production';
@@ -339,30 +407,7 @@ function loadState(): CampusStateSnapshot {
     if (raw) {
       const parsed = JSON.parse(raw) as CampusStateSnapshot;
       if (parsed && Array.isArray(parsed.documents) && Array.isArray(parsed.users)) {
-        // Purge any legacy unverified TOC/cover/logo/whole-page figures on load
-        for (const doc of parsed.documents) {
-          if (Array.isArray(doc.figures) && doc.figures.length > 0) {
-            doc.figures = sanitizeDocumentFigures(doc.figures, doc.id);
-          }
-        }
-        // Hydrate Exam Intelligence dataset seamlessly for pre-existing local snapshots
-        if (!parsed.examIntelligence || !Array.isArray(parsed.examIntelligence.pyqPapers)) {
-          parsed.examIntelligence = createInitialExamIntelligenceState();
-        }
-        // Ensure Doubt Exchange remains anonymous for all student posts and replies
-        if (Array.isArray(parsed.doubts)) {
-          for (const d of parsed.doubts) {
-            d.authorName = 'Anonymous Student';
-            if (Array.isArray(d.replies)) {
-              for (const rep of d.replies) {
-                if (rep.authorRole !== 'teacher' && rep.authorRole !== 'admin') {
-                  rep.authorName = 'Anonymous Student';
-                }
-              }
-            }
-          }
-        }
-        return parsed;
+        return sanitizeLoadedState(parsed);
       }
     }
   } catch (err) {
@@ -375,12 +420,18 @@ function loadState(): CampusStateSnapshot {
 let state: CampusStateSnapshot = loadState();
 
 function persistState(): void {
-  if(accounts) return accounts.save(state);
-  try {
-    fs.mkdirSync(DATA_DIR, { recursive: true });
-    fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
-  } catch (err) {
-    console.warn('Unable to write local state file:', err);
+  if(accounts) {
+    accounts.save(state);
+  } else {
+    try {
+      fs.mkdirSync(DATA_DIR, { recursive: true });
+      fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
+    } catch (err) {
+      console.warn('Unable to write local state file:', err);
+    }
+  }
+  if (!phoneDemo && !process.env.NODE_TEST_CONTEXT && isNeonConfigured()) {
+    scheduleNeonSnapshotSave(state);
   }
 }
 
@@ -629,8 +680,65 @@ function ensureDocumentStudyPackGenerated(
 }
 
 export async function startServer() {
+  // Hydrate or initialize Neon PostgreSQL database before accepting requests
+  if (!phoneDemo && !process.env.NODE_TEST_CONTEXT && isNeonConfigured()) {
+    try {
+      await initNeonSchema();
+      const remoteState = await loadSnapshotFromNeon();
+      if (remoteState && Array.isArray(remoteState.documents) && Array.isArray(remoteState.users)) {
+        state = sanitizeLoadedState(remoteState);
+        // Refresh local disk backup for fast offline inspection
+        try {
+          if (accounts) accounts.save(state);
+          else {
+            fs.mkdirSync(DATA_DIR, { recursive: true });
+            fs.writeFileSync(DATA_FILE, JSON.stringify(state, null, 2), 'utf-8');
+          }
+        } catch {
+          // Non-fatal local mirror warning
+        }
+        console.log(`[NeonDB] Hydrated state (${state.users.length} users, ${state.documents.length} documents).`);
+      } else {
+        await saveSnapshotToNeonNow(state);
+        console.log(`[NeonDB] Initialized & migrated local state (${state.users.length} users, ${state.documents.length} documents).`);
+      }
+    } catch (err) {
+      console.warn('[NeonDB] Startup sync unavailable, using local fallback:', err instanceof Error ? err.message : err);
+    }
+  }
+
   const app = express();
-  privateDeployment(app,process.env,!!accounts);
+  if (phoneDemo) {
+    const gates = new Map<string,ReturnType<typeof express>>();
+    app.use((req,res,next)=>{
+      const host=req.headers.host || '';
+      if(!/^[a-z0-9-]+\.((app\.)?lhr\.life|free\.pinggy\.net|run\.pinggy-free\.link)$/.test(host)) return res.sendStatus(403);
+      if(!gates.has(host)){
+        if(gates.size>=5)return res.sendStatus(403);
+        const gate=express();
+        privateDeployment(gate,{...process.env,NODE_ENV:'production',CAMPUS_ORIGIN:'https://'+host});
+        gates.set(host,gate);
+      }
+      // The loopback-only SSH relay terminates TLS and can omit the scheme.
+      res.set('Strict-Transport-Security','max-age=3600');
+      if(!req.headers['x-forwarded-proto'])req.headers['x-forwarded-proto']='https';
+      gates.get(host)!(req,res,next);
+    });
+    app.get('/',(_req,res)=>res.redirect('/student?tab=library'));
+    const compressed=new Map<string,Buffer>();
+    app.get('/assets/:file',(req,res,next)=>{
+      const name=req.params.file;
+      if(!/^[\w.-]+\.(js|mjs|css)$/.test(name)||!req.acceptsEncodings('gzip'))return next();
+      const file=path.resolve('dist/assets',name);
+      if(!fs.existsSync(file))return next();
+      if(!compressed.has(name))compressed.set(name,gzipSync(fs.readFileSync(file)));
+      res.vary('Accept-Encoding').set('Content-Encoding','gzip').type(path.extname(name)).send(compressed.get(name));
+    });
+    app.use('/api',(req,res,next)=>{
+      if(/^\/(state|documents\/upload\/(init|[\w-]+\/(chunk|complete))|documents\/[\w-]+\/(pdf|pages\/\d+\/image|figures\/[\w.-]+)|ai\/(ask|paper-questions|health|providers))$/.test(req.path))return next();
+      res.sendStatus(404);
+    });
+  } else privateDeployment(app,process.env,!!accounts);
   const SAFE_ID_RE = /^(?!\.{1,2}$)[a-zA-Z0-9._-]+$/;
   app.use('/api/ai/ask', express.json({limit:'61mb'}));
   app.use(express.json({ limit: '10mb' }));
@@ -706,7 +814,7 @@ export async function startServer() {
   });
 
   // --- Bootstrap / Snapshot ---
-  app.get('/api/state', (_req, res) => {
+  app.get('/api/state', (req, res) => {
     const groqCfg = getGroqConfig();
     const vcStats = getSourcePipelineStats('vtu_circle');
     const vsStats = getSourcePipelineStats('vtu_sync');
@@ -723,12 +831,20 @@ export async function startServer() {
       }
     }
     const qdrantCfg = getQdrantConfig();
+    const s3Ready = isS3Configured();
     for (const doc of state.documents) {
-      doc.hasPdfFile = fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`));
+      const hasLocalPdf = fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`));
+      doc.hasPdfFile = hasLocalPdf || Boolean(s3Ready && doc.hasPdfFile);
     }
+    if(phoneDemo && req.acceptsEncodings('gzip')){
+      return res.type('json').vary('Accept-Encoding').set('Content-Encoding','gzip')
+        .send(gzipSync(JSON.stringify({state,currentUserId:'stu-priya',integrations:{}})));
+    }
+    const neonSync = getNeonSyncStatus();
+    const storageStatus = getObjectStorageStatus();
     res.json({
       state: accounts ? visibleState(state,res.locals.user) : state,
-      currentUserId:res.locals.user?.id,
+      currentUserId:phoneDemo ? 'stu-priya' : res.locals.user?.id,
       integrations: {
         geminiConfigured: Boolean(getGeminiClient()),
         groqConfigured: Boolean(groqCfg.apiKey),
@@ -736,6 +852,10 @@ export async function startServer() {
         qdrantConfigured: Boolean(qdrantCfg.url),
         qdrantCollection: qdrantCfg.collection,
         supabaseConfigured: Boolean(process.env.VITE_SUPABASE_URL && process.env.VITE_SUPABASE_ANON_KEY),
+        neonConfigured: neonSync.configured,
+        neonLastSyncedAt: neonSync.lastSyncedAt,
+        objectStorageConfigured: storageStatus.configured,
+        objectStorageBucket: storageStatus.bucket,
         githubConfigured: Boolean(process.env.GITHUB_TOKEN),
       },
     });
@@ -985,28 +1105,68 @@ export async function startServer() {
         return res.json({...result,text:cleanCitations(result.text,chunks.length?[currentPdfPage]:[]),
           marks:result.examMarks, citations:[], figures:[], followUps:[], snipBbox:box,currentPdfPage});
       }
-      const searchQuery = currentPdfPage && /\b(?:this|current) (?:pdf )?page\b/i.test(query)
-        ? 'PDF page ' + currentPdfPage : context.searchQuery;
+      const parsedBase = parseRagQuery(context.searchQuery, {
+        currentPdfPage,
+        totalPdfPages: doc.totalPdfPages,
+      });
+      const asksExplicitCurrentPage =
+        Boolean(currentPdfPage) &&
+        /\b(?:this|current)\s+(?:pdf\s+)?page\b/i.test(query) &&
+        !/\b(?:topic|concept|section)\b/i.test(query);
+      const isBareDeicticRef =
+        Boolean(currentPdfPage) &&
+        context.refersToCurrentPage &&
+        !context.activeTopicQuery &&
+        !context.isNavigationCommand &&
+        !parsedBase.requestedPdfPage &&
+        !parsedBase.requestedPrintedPage &&
+        !parsedBase.requestedRange &&
+        !parsedBase.requestedChapter &&
+        !parsedBase.requestedFigureLabel &&
+        !parsedBase.requestedExampleLabel &&
+        !parsedBase.requestedSectionNumber;
+      const activePageTopic =
+        isBareDeicticRef && !asksExplicitCurrentPage && currentPdfPage
+          ? resolveActiveTopicFromPage(doc, currentPdfPage)
+          : '';
+      const searchQuery =
+        asksExplicitCurrentPage && !context.activeTopicQuery
+          ? 'PDF page ' + currentPdfPage
+          : isBareDeicticRef
+            ? activePageTopic
+              ? `${activePageTopic} on this page`
+              : 'PDF page ' + currentPdfPage
+            : context.searchQuery;
       const compareWithBook = /\b(textbook|this book|current page|this page|my book)\b/i.test(query);
       function cleanCitations(text:string, pages: number[]) {
-        return text.replace(/\[PDF\s+p(?:age)?\.?\s*(\d+)[^\]\n]*\]/gi, (_, number) =>
-          pages.includes(Number(number)) ? '[PDF p.' + number + ']' : '');
+        return text
+          .replace(/\[PDF\s+p(?:age)?\.?\s*X[^\]\n]*\]/gi, '')
+          .replace(/\[PDF\s+p(?:age)?\.?\s*(\d+)[^\]\n]*\]/gi, (_, number) =>
+            pages.includes(Number(number)) ? '[PDF p.' + number + ']' : '');
       }
-      if (attachedFiles.length ? !compareWithBook : mode === 'tutor' && !needsTextbook(searchQuery)) {
+      if (attachedFiles.length ? !compareWithBook : mode === 'tutor' && !shouldUseTextbookForTutor(query, context, Boolean(currentPdfPage))) {
         const result = await generateUnifiedAnswer({
           mode, query, history, attachedFiles, marks:validMarks, liveLesson: req.body.liveLesson === true,
           docTitle: doc.title, chunks: [], preferredProvider: req.body.preferredProvider,
           enableWebSearch: req.body.enableWebSearch,
         });
-        return res.json({ ...result, text:cleanCitations(result.text,[]), marks: result.examMarks, citations: [], followUps: [], isConversational: mode === 'tutor' });
+        return res.json({ ...result, text:cleanCitations(result.text,[]), marks: result.examMarks, citations: [], followUps: [], isConversational: mode === 'tutor', targetPdfPage: null });
       }
-      let retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage);
+      const retrievalOptions = {
+        maxChunks: mode === 'tutor' ? 12 : 8,
+        expandAdjacentPages: mode === 'tutor' && !context.isNavigationCommand && !asksExplicitCurrentPage,
+        excludePagesForExpansion:
+          mode === 'tutor' && context.isDeepeningFollowUp && context.previouslyCitedPages.length > 0
+            ? context.previouslyCitedPages
+            : undefined,
+      };
+      let retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage, retrievalOptions);
       let verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
 
       const storedPdfPath = path.join(UPLOADS_DIR, `${doc.id}.pdf`);
       const wantsVisualDiagram =
         /\b(diagram|figure|draw|sketch|architecture|model|flowchart|circuit|graph|illustration)\b/i.test(
-          query
+          searchQuery
         );
 
       // If this is a scanned PDF with pending OCR pages and retrieval missed (or no diagrams are indexed yet),
@@ -1021,26 +1181,40 @@ export async function startServer() {
           ensureDocumentOcrProcessed(doc.id),
           new Promise<void>((resolve) => setTimeout(resolve, 45000)),
         ]);
-        retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage);
+        retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage, retrievalOptions);
         verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
       }
 
       // Hybrid Vector Search (Qdrant / Local 384-dim Vector Cache) for semantic & diagram queries
       if (
-        retrieval.resolution.intent === 'semantic' ||
-        retrieval.resolution.intent === 'diagram'
+        !context.isNavigationCommand &&
+        !retrieval.resolution.requestedFigureLabel &&
+        (retrieval.resolution.intent === 'semantic' ||
+          retrieval.resolution.intent === 'diagram')
       ) {
+        if (doc.pages.length > 0) {
+          ensureLocalVectorIndex({
+            documentId: doc.id,
+            subjectCode: doc.subjectCode,
+            chunks: chunkDocumentPages(doc.id, doc.pages),
+          });
+        }
         const vectorHits = await searchDocumentVectors({
           query: searchQuery,
           documentId: doc.id,
-          limit: 6,
+          limit: mode === 'tutor' ? 8 : 6,
           geminiClient: getGeminiClient(),
         }).catch(() => []);
         if (vectorHits.length > 0) {
           const existingChunkIds = new Set(retrieval.chunks.map((c) => c.chunkId));
+          const maxTotal = mode === 'tutor' ? 12 : 8;
+          const hadStrongLexical = retrieval.chunks.length >= 4;
           for (const hit of vectorHits) {
             if (hit.chunk.documentId !== doc.id) continue;
-            if (!existingChunkIds.has(hit.chunk.chunkId) && retrieval.chunks.length < 8) {
+            const minScore =
+              hit.source === 'qdrant' ? 0.2 : hadStrongLexical ? 0.28 : 0.16;
+            if (hit.score < minScore) continue;
+            if (!existingChunkIds.has(hit.chunk.chunkId) && retrieval.chunks.length < maxTotal) {
               existingChunkIds.add(hit.chunk.chunkId);
               retrieval.chunks.push(hit.chunk);
               retrieval.citations.push({
@@ -1059,6 +1233,49 @@ export async function startServer() {
                 score: hit.score,
               });
             }
+          }
+          verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
+        }
+      }
+
+      // On deepening tutor follow-ups ("continue", "give an example", "what else"),
+      // pull additional unread textbook chunks from the same chapter/topic instead of relying only on prior excerpts.
+      if (
+        mode === 'tutor' &&
+        context.isDeepeningFollowUp &&
+        !context.isNavigationCommand &&
+        context.previouslyCitedPages.length > 0
+      ) {
+        const existingChunkIds = new Set(retrieval.chunks.map((c) => c.chunkId));
+        const prevSet = new Set(context.previouslyCitedPages);
+        const overlapCount = retrieval.chunks.filter((c) => prevSet.has(c.pdfPage)).length;
+        if (retrieval.chunks.length < 6 || overlapCount >= Math.ceil(retrieval.chunks.length * 0.5)) {
+          const anchorPages =
+            retrieval.chunks.length > 0
+              ? Array.from(new Set([...context.previouslyCitedPages, retrieval.chunks[0].pdfPage]))
+              : context.previouslyCitedPages;
+          const extraChunks = getAdditionalTopicChunks(
+            doc,
+            anchorPages,
+            existingChunkIds,
+            prevSet,
+            4
+          );
+          for (const extra of extraChunks) {
+            retrieval.chunks.push(extra);
+            retrieval.citations.push({
+              chunkId: extra.chunkId,
+              documentId: doc.id,
+              documentTitle: doc.title,
+              pdfPage: extra.pdfPage,
+              printedPage: extra.printedPage,
+              printedLabel: extra.printedLabel,
+              passageId: extra.passageId,
+              heading: extra.heading,
+              excerpt:
+                extra.text.length > 180 ? `${extra.text.slice(0, 177).trim()}...` : extra.text,
+              score: 0.72,
+            });
           }
           verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
         }
@@ -1100,9 +1317,10 @@ export async function startServer() {
       let newlyExtractedCount = 0;
       const stageARejected: RejectedFigureRecord[] = [];
 
+      const diagramQuery = retrieval.resolution.isNavigationCommand ? query : searchQuery;
       if (fs.existsSync(storedPdfPath)) {
         const unprocessedPages = findUnprocessedDiagramPagesForQuery(
-          query,
+          diagramQuery,
           doc,
           retrieval.chunks,
           6
@@ -1155,24 +1373,58 @@ export async function startServer() {
 
       // Stage A + Stage B pre-render retrieval, file/dimension check, and visual topic verification
       const isOllamaPreferred = (req.body as any)?.preferredProvider === 'ollama';
+      const figureAnchorPage =
+        retrieval.resolution.requestedPdfPage ??
+        (retrieval.resolution.requestedFigureLabel ? retrieval.chunks[0]?.pdfPage : undefined);
       let { verifiedFigures, diagnostics } = await retrieveAndVerifyFigures({
-        query,
+        query: diagramQuery,
         doc,
         retrievedChunks: retrieval.chunks,
-        requestedPdfPage: retrieval.resolution.requestedPdfPage,
+        requestedPdfPage: figureAnchorPage,
         geminiClient: isOllamaPreferred ? null : getGeminiClient(),
         candidatePagesFound,
         stageARejected,
         newlyExtractedCount,
       });
 
+      // Guarantee every verified figure's PDF page has a supporting citation/chunk
+      // so cleanCitations never strips valid [PDF p.X] references for displayed diagrams.
+      const citedChunkPages = new Set(retrieval.chunks.map((c) => c.pdfPage));
+      for (const fig of verifiedFigures) {
+        if (citedChunkPages.has(fig.pdfPage)) continue;
+        const figPage = doc.pages.find((p) => p.pdfPage === fig.pdfPage);
+        if (!figPage) continue;
+        const pageChunks = chunkDocumentPages(doc.id, [figPage]).filter((c) => c.text.trim().length > 0);
+        const matchChunk =
+          pageChunks.find((c) => c.contentType === 'diagram' || c.heading.includes(fig.figureNumber || fig.caption)) ||
+          pageChunks[0];
+        if (!matchChunk) continue;
+        citedChunkPages.add(fig.pdfPage);
+        retrieval.chunks.push(matchChunk);
+        retrieval.citations.push({
+          chunkId: matchChunk.chunkId,
+          documentId: doc.id,
+          documentTitle: doc.title,
+          pdfPage: matchChunk.pdfPage,
+          printedPage: matchChunk.printedPage,
+          printedLabel: matchChunk.printedLabel,
+          passageId: matchChunk.passageId,
+          heading: matchChunk.heading,
+          excerpt:
+            matchChunk.text.length > 180
+              ? `${matchChunk.text.slice(0, 177).trim()}...`
+              : matchChunk.text,
+          score: 0.88,
+        });
+      }
+      verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
 
       const evidenceXml =
         retrieval.chunks.length > 0 ? formatEvidenceBlock(retrieval.chunks) : '';
       const preGenerationResolution =
         retrieval.chunks.length > 0
             ? retrieval.resolution.resolutionSummary
-            : `Searched full PDF ("${doc.title}"); supplemented with standard VTU academic knowledge`;
+            : `Searched full PDF ("${doc.title}"); no exact textbook match found`;
 
       const aiResult = await generateUnifiedAnswer({
         liveLesson: req.body.liveLesson === true,
@@ -1185,7 +1437,8 @@ export async function startServer() {
         evidenceXml,
         chunks: retrieval.chunks,
         figures: verifiedFigures,
-        currentPdfPage: retrieval.resolution.requestedPdfPage || currentPdfPage,
+        currentPdfPage:
+          retrieval.resolution.requestedPdfPage ?? retrieval.chunks[0]?.pdfPage ?? currentPdfPage,
         enableWebSearch: (req.body as any).enableWebSearch,
         preferredProvider: (req.body as any).preferredProvider,
         attachedFiles,
@@ -1242,8 +1495,22 @@ export async function startServer() {
       const resolutionSummary = `${preGenerationResolution}${figureSummaryNote}`;
 
       const firstChunk = retrieval.chunks[0];
+      const nextPdfPage = firstChunk && firstChunk.pdfPage < doc.totalPdfPages ? firstChunk.pdfPage + 1 : null;
+      const targetPdfPage =
+        retrieval.resolution.requestedPdfPage ??
+        verifiedCitations[0]?.pdfPage ??
+        displayedFigures[0]?.pdfPage ??
+        null;
       const followUps = mode === 'tutor' && !aiResult.isVtuExamAnswer && !aiResult.isVtuExam
-        ? ['Can you explain that more simply?', 'Give me a real-world example', 'How does that work?']
+        ? [
+            ...(context.isNavigationCommand && firstChunk
+              ? ['Explain the main things from this topic']
+              : displayedFigures[0]
+                ? [`Walk me through ${displayedFigures[0].caption || `the diagram on PDF p.${displayedFigures[0].pdfPage}`}`]
+                : ['Explain that more simply']),
+            'Give me a worked example and continue',
+            ...(nextPdfPage ? [`Go to next page (PDF p.${nextPdfPage})`] : ['Quiz me on this topic']),
+          ]
         : aiResult.isVtuExamAnswer
         ? [
             `Write a 2-mark concise revision version of this topic`,
@@ -1270,6 +1537,11 @@ export async function startServer() {
                 : `Write a 10-mark VTU exam answer with neat diagram`,
             ];
 
+      const noMatchNotice =
+        mode === 'tutor' && retrieval.chunks.length === 0 && !attachedFiles.length
+          ? `No matching passage was found in "${doc.title}".`
+          : undefined;
+
       return res.json({
         text: aiResult.text,
         citations: verifiedCitations,
@@ -1282,9 +1554,10 @@ export async function startServer() {
         followUps,
         aiSource: aiResult.aiSource,
         modelUsed: aiResult.modelUsed,
-        aiNotice: aiResult.aiNotice,
+        aiNotice: [noMatchNotice, aiResult.aiNotice].filter(Boolean).join(' ') || undefined,
         marks: aiResult.examMarks,
         webCitations: aiResult.webCitations,
+        targetPdfPage,
       });
     } catch (error: unknown) {
       console.error('Reader answer failed', error instanceof Error ? error.name : 'Unknown error');
@@ -1294,16 +1567,40 @@ export async function startServer() {
 
   // --- Serve Extracted Original Textbook Figure Images & Rendered Page Previews ---
   // Express sendFile supports HEAD, byte ranges, If-Range and 416 responses.
-  app.get('/api/documents/:docId/pdf', (req, res) => {
+  app.get('/api/db/health', async (_req, res) => {
+    const [neon, storage] = await Promise.all([
+      checkNeonHealth(),
+      Promise.resolve(getObjectStorageStatus()),
+    ]);
+    res.json({ neon, sync: getNeonSyncStatus(), storage });
+  });
+
+  app.get('/api/documents/:docId/pdf', async (req, res) => {
     const id = req.params.docId;
     if (!SAFE_ID_RE.test(id)) return res.status(400).json({error:'Invalid document ID.'});
     const file = path.resolve(UPLOADS_DIR, id + '.pdf');
     if (!file.startsWith(path.resolve(UPLOADS_DIR) + path.sep)) return res.sendStatus(400);
-    if (!state.documents.some(d => d.id === id) || !fs.lstatSync(file,{throwIfNoEntry:false})?.isFile())
+    if (!state.documents.some(d => d.id === id))
       return res.status(404).json({error:'Original PDF is not stored.'});
-    res.set({'Content-Type':'application/pdf', 'Content-Disposition':'inline', 'Accept-Ranges':'bytes',
-      'Cache-Control':'private, no-cache', 'X-Content-Type-Options':'nosniff'});
-    return res.sendFile(file,{acceptRanges:true,cacheControl:false});
+    if (fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) {
+      res.set({'Content-Type':'application/pdf', 'Content-Disposition':'inline', 'Accept-Ranges':'bytes',
+        'Cache-Control':'private, no-cache', 'X-Content-Type-Options':'nosniff'});
+      return res.sendFile(file,{acceptRanges:true,cacheControl:false});
+    }
+    if (isS3Configured()) {
+      try {
+        const signedUrl = await getObjectSignedUrl({
+          key: `documents/${id}.pdf`,
+          expiresIn: 3600,
+          responseContentType: 'application/pdf',
+          responseContentDisposition: 'inline',
+        });
+        if (signedUrl) return res.redirect(302, signedUrl);
+      } catch (err) {
+        console.warn('S3 PDF signed URL error:', err);
+      }
+    }
+    return res.status(404).json({error:'Original PDF is not stored.'});
   });
 
   app.post(['/api/documents/:id/summary','/api/documents/:id/quiz'], async (req,res) => {
@@ -1664,8 +1961,12 @@ export async function startServer() {
       []
     );
 
-    // Automatically extract original diagrams from candidate pages (up to 12 pages immediately; remaining pages extract on-demand per query)
-    const targetDiagramPages = extracted.diagramCandidatePages.slice(0, 12);
+    // Automatically extract original diagrams from candidate pages (skipped synchronously in low-memory/Render mode; extracted on-demand per query)
+    const lowMemoryMode =
+      process.env.LOW_MEMORY_MODE === '1' ||
+      process.env.RENDER === 'true' ||
+      process.env.SKIP_SYNC_DIAGRAM_EXTRACTION === '1';
+    const targetDiagramPages = lowMemoryMode ? [] : extracted.diagramCandidatePages.slice(0, 12);
     const storedPdfPath = path.join(UPLOADS_DIR, `${docId}.pdf`);
     let extractedFigures: AcademicDocument['figures'] = [];
     let visuallyProcessedPages: number[] = [];
@@ -2229,6 +2530,12 @@ export async function startServer() {
         attachmentUrl = `/api/submissions/${encodeURIComponent(submId)}/file`;
         attachmentMimeType = detected.mimeType;
         attachmentSizeBytes = uploadedFile.size;
+        void putObjectAsset({
+          key: `submissions/${diskName}`,
+          body: uploadedFile.buffer,
+          contentType: detected.mimeType,
+          localPath: diskPath,
+        }).catch((err) => console.warn('Object storage submission upload warning:', err));
       }
 
       const prevVersions = state.submissions.filter(
@@ -2274,7 +2581,7 @@ export async function startServer() {
     return handleSubmission();
   });
 
-  app.get('/api/submissions/:id/file', (req, res) => {
+  app.get('/api/submissions/:id/file', async (req, res) => {
     const rawId = String(req.params.id || '');
     if (!/^subm-[A-Za-z0-9_-]{3,40}$/.test(rawId)) {
       return res.status(400).json({ error: 'Invalid submission identifier.' });
@@ -2299,6 +2606,27 @@ export async function startServer() {
         res.setHeader('Content-Type', mime);
         res.setHeader('Content-Disposition', `inline; filename="${safeName}"`);
         return res.sendFile(candidatePath);
+      }
+    }
+    if (isS3Configured()) {
+      const ext =
+        subm.attachmentMimeType === 'image/png'
+          ? '.png'
+          : subm.attachmentMimeType === 'image/jpeg'
+            ? '.jpg'
+            : subm.attachmentMimeType === 'image/webp'
+              ? '.webp'
+              : '.pdf';
+      try {
+        const signedUrl = await getObjectSignedUrl({
+          key: `submissions/${rawId}${ext}`,
+          expiresIn: 3600,
+          responseContentType: subm.attachmentMimeType || 'application/pdf',
+          responseContentDisposition: 'inline',
+        });
+        if (signedUrl) return res.redirect(302, signedUrl);
+      } catch (err) {
+        console.warn('S3 submission signed URL error:', err);
       }
     }
     return res.status(404).json({ error: 'Submission attachment file not found.' });
@@ -4056,7 +4384,7 @@ export async function startServer() {
   );
 
   // --- Vite Dev Middleware / Static Production Assets ---
-  if (process.env.NODE_ENV === 'production') {
+  if (process.env.NODE_ENV === 'production' || phoneDemo) {
     const distDir = path.resolve(process.cwd(), 'dist');
     app.use(express.static(distDir));
     app.get('*', (_req, res) => {
@@ -4089,12 +4417,17 @@ export async function startServer() {
 
   if(process.env.NODE_TEST_CONTEXT)return app;
   const host = process.env.NODE_ENV==='production' ? '0.0.0.0' : '127.0.0.1';
-  app.listen(PORT, host, () => {
+  const server = app.listen(PORT, host, () => {
     console.log(`CampusConnect server listening on ${host}:${PORT}`);
+    if(phoneDemo)return;
     // Automatically keep VTU Circle / VTU Sync catalog updated if empty or >24h stale
     startAutoCatalogRefreshScheduler();
-    // Resume background OCR and full diagram extraction for uploaded PDFs
-    if (getGeminiClient()) {
+    // Resume background OCR and full diagram extraction for uploaded PDFs (skip eager diagram batch on low-memory/Render instances)
+    const lowMemoryMode =
+      process.env.LOW_MEMORY_MODE === '1' ||
+      process.env.RENDER === 'true' ||
+      process.env.SKIP_SYNC_DIAGRAM_EXTRACTION === '1';
+    if (getGeminiClient() && !lowMemoryMode) {
       setTimeout(() => {
         for (const doc of state.documents) {
           if (!fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`))) continue;
@@ -4110,6 +4443,13 @@ export async function startServer() {
       }, 1500);
     }
   });
+  const shutdown = () => {
+    void closeNeonPool().finally(() => {
+      server.close(() => process.exit(0));
+    });
+  };
+  process.once('SIGINT', shutdown);
+  process.once('SIGTERM', shutdown);
 }
 
 if(!process.env.NODE_TEST_CONTEXT) void startServer();
