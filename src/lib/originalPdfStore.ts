@@ -8,8 +8,36 @@ import {getNeonPool} from './neonDb.ts';
 import {getS3Client,getS3Bucket,putObjectAsset} from './objectStorage.ts';
 
 const partSize=1024*1024;
+const MAX_CACHED_PARTS=3; // Strictly bounded <= 3 MB LRU to eliminate repeated Neon round-trips on Range requests
+const MAX_CACHED_SIZES=100;
+const partCache=new Map<string,Buffer>();
+const sizeCache=new Map<string,number>();
+
+function setCachedSize(id:string,size:number){
+  if(sizeCache.size>=MAX_CACHED_SIZES)sizeCache.delete(sizeCache.keys().next().value!);
+  sizeCache.set(id,size);
+}
+
+function getCachedPart(key:string){
+  const hit=partCache.get(key);
+  if(hit){partCache.delete(key);partCache.set(key,hit)}
+  return hit;
+}
+
+function setCachedPart(key:string,bytes:Buffer){
+  if(partCache.has(key))partCache.delete(key);
+  else if(partCache.size>=MAX_CACHED_PARTS)partCache.delete(partCache.keys().next().value!);
+  partCache.set(key,bytes);
+}
+
+function evictDocCache(id:string){
+  sizeCache.delete(id);
+  const prefix=id+':';
+  for(const k of partCache.keys())if(k.startsWith(prefix))partCache.delete(k);
+}
 
 export async function saveOriginalPdf(id:string,file:string){
+  evictDocCache(id);
   if(getS3Client()){
     await putObjectAsset({key:'documents/'+id+'.pdf',body:fs.createReadStream(file),localPath:file,contentType:'application/pdf'});
     return;
@@ -41,6 +69,7 @@ export async function saveOriginalPdf(id:string,file:string){
 }
 
 export async function deleteOriginalPdf(id:string){
+  evictDocCache(id);
   await getNeonPool()?.query('DELETE FROM cc_original_pdfs WHERE id=$1',[id]);
 }
 
@@ -68,17 +97,27 @@ export async function serveStoredOriginal(req:Request,res:Response,id:string){
   }
   const pool=getNeonPool();
   if(!pool)return res.sendStatus(404);
-  const size=Number((await pool.query('SELECT size_bytes FROM cc_original_pdfs WHERE id=$1',[id])).rows[0]?.size_bytes);
+  let size=sizeCache.get(id)||0;
+  if(!size){
+    size=Number((await pool.query('SELECT size_bytes FROM cc_original_pdfs WHERE id=$1',[id])).rows[0]?.size_bytes);
+    if(size)setCachedSize(id,size);
+  }
   if(!size)return res.sendStatus(404);
   const start=match?(match[1]?Number(match[1]):Math.max(0,size-Number(match[2]))):0;
   const end=match?.[1] && match[2]?Math.min(size-1,Number(match[2])):size-1;
   if(start>end || start>=size)return res.set('Content-Range','bytes */'+size).sendStatus(416);
+  res.set('ETag',`"pdf-${id}-${size}"`);
   res.status(match?206:200).set('Content-Length',String(end-start+1));
   if(match)res.set('Content-Range',`bytes ${start}-${end}/${size}`);
   if(req.method==='HEAD')return res.end();
   for(let part=Math.floor(start/partSize);part<=Math.floor(end/partSize) && !res.destroyed;part++){
-    const bytes:Buffer|undefined=(await pool.query('SELECT bytes FROM cc_original_pdf_parts WHERE id=$1 AND part=$2',[id,part])).rows[0]?.bytes;
-    if(!bytes)throw Error('Missing PDF storage part.');
+    const key=id+':'+part;
+    let bytes=getCachedPart(key);
+    if(!bytes){
+      bytes=(await pool.query('SELECT bytes FROM cc_original_pdf_parts WHERE id=$1 AND part=$2',[id,part])).rows[0]?.bytes as Buffer|undefined;
+      if(!bytes)throw Error('Missing PDF storage part.');
+      setCachedPart(key,bytes);
+    }
     const offset=part*partSize;
     if(!res.write(bytes.subarray(Math.max(0,start-offset),end-offset+1))){
       const controller=new AbortController();

@@ -155,6 +155,7 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
   const [analyzing, setAnalyzing] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const autoAnalyzedRef = useRef<Set<string>>(new Set());
+  const loadSeqRef = useRef(0);
 
   // Modals & PDF download state
   const [uploadOpen, setUploadOpen] = useState(false);
@@ -237,6 +238,7 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
   // Trigger complete subject analysis on the backend
   const runCompleteAnalysis = useCallback(
     async (code: string, triggerReason: string, silentToast = false) => {
+      const seq = loadSeqRef.current;
       setAnalyzing(true);
       setError(null);
       try {
@@ -256,19 +258,21 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
           throw new Error(parsed.errorMessage || `Failed to analyze ${code}.`);
         }
         const nextDataset = parsed.data.dataset;
+        if (loadSeqRef.current !== seq) return;
         setDataset(nextDataset);
         void fetchSubjects(subjectQuery);
         if (!silentToast) {
           showToast(
-            `${nextDataset.subjectCode} Analysis V${nextDataset.currentVersion} complete: ${nextDataset.analytics.totalPapersAnalyzed}/${nextDataset.analytics.totalPapersAvailable} papers analyzed (${nextDataset.analytics.totalQuestionsExtracted} questions).`
+            `${nextDataset.subjectCode} Analysis V${nextDataset.currentVersion}: ${nextDataset.analytics.totalPapersAnalyzed}/${nextDataset.analytics.totalPapersAvailable} papers analyzed (${nextDataset.analytics.totalQuestionsExtracted} questions).`
           );
         }
       } catch (err) {
+        if (loadSeqRef.current !== seq) return;
         const msg = err instanceof Error ? err.message : `Analysis failed for ${code}.`;
         setError(msg);
         showToast(msg);
       } finally {
-        setAnalyzing(false);
+        if (loadSeqRef.current === seq) setAnalyzing(false);
       }
     },
     [fetchSubjects, showToast, subjectQuery]
@@ -277,8 +281,13 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
   // Load dataset whenever subjectCode changes
   const loadSubjectDataset = useCallback(
     async (code: string) => {
+      const seq = ++loadSeqRef.current;
+      const normalized = code.trim().toUpperCase();
       setLoading(true);
+      setAnalyzing(false);
       setError(null);
+      // Clear stale subject dataset immediately so switching subjects never flashes the previous subject title
+      setDataset((prev) => (prev && prev.normalizedCode === normalized ? prev : null));
       setExpandedPaperId(null);
       setExpandedImportantId(null);
       setExpandedClusterId(null);
@@ -296,6 +305,7 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
           res,
           `Loading ${code}`
         );
+        if (loadSeqRef.current !== seq) return;
         if (!parsed.ok || !parsed.data?.dataset) {
           throw new Error(parsed.errorMessage || `Could not load subject ${code}.`);
         }
@@ -317,6 +327,7 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
           );
         }
       } catch (err) {
+        if (loadSeqRef.current !== seq) return;
         setLoading(false);
         setError(err instanceof Error ? err.message : `Unable to load ${code}.`);
       }

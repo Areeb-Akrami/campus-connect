@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
-import { extractPdfPagesFromBufferViaPython, loadPdfJsLazy } from './pdfRuntime';
+import { extractPdfLinesFromBufferViaPython, loadPdfJsLazy } from './pdfRuntime';
 import type {
   ExtractedExamQuestion,
   SubjectAnalysisDataset,
@@ -46,11 +46,14 @@ const MAX_STUDENT_UPLOAD_BYTES = 25 * 1024 * 1024; // 25 MB cap for individual e
 
 interface CachedPdfExtraction {
   sha256: string;
+  extractorVersion?: number;
   pageCount: number;
   extractedAt: string;
   rawText: string;
   isScanned: boolean;
 }
+
+const LINE_EXTRACTOR_VERSION = 2;
 
 interface StoredStudentUploadPaper {
   id: string;
@@ -176,16 +179,17 @@ async function extractStructuredPdfText(
 ): Promise<CachedPdfExtraction> {
   if (!options?.forceReextract) {
     const cached = loadCachedExtraction(sha256);
-    if (cached) return cached;
+    if (cached && cached.extractorVersion === LINE_EXTRACTOR_VERSION) return cached;
   }
 
   const maxPages = options?.maxPages ?? 12;
   try {
-    const pyOut = await extractPdfPagesFromBufferViaPython(buffer, maxPages, false);
+    const pyOut = await extractPdfLinesFromBufferViaPython(buffer, maxPages);
     const rawText = pyOut.pages.map((p) => p.text.trim()).filter(Boolean).join('\n').trim();
     const cleanedLen = cleanVtuPdfText(rawText).replace(/\s+/g, '').length;
     const extraction: CachedPdfExtraction = {
       sha256,
+      extractorVersion: LINE_EXTRACTOR_VERSION,
       pageCount: pyOut.totalPages,
       extractedAt: new Date().toISOString(),
       rawText,

@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { GoogleGenAI } from '@google/genai';
-import { extractPdfPagesFromBufferViaPython, loadPdfJsLazy } from './pdfRuntime';
+import { extractPdfPagesFromBufferViaPython, loadPdfJsLazy, resolvePythonBinary } from './pdfRuntime';
 import type {
   AcademicDocument,
   SubjectChatAnswerPayload,
@@ -146,7 +146,8 @@ async function renderPdfPageToAsset(
   if (!fs.existsSync(pngPath) || fs.statSync(pngPath).size < 1024) {
     const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
     try {
-      await execFileAsync('python', [scriptPath, 'render', pdfPath, String(pageNum), pngPath, String(dpi)], {
+      const pyBin = await resolvePythonBinary();
+      await execFileAsync(pyBin, [scriptPath, 'render', pdfPath, String(pageNum), pngPath, String(dpi)], {
         timeout: 35000,
       });
     } catch {
@@ -193,7 +194,8 @@ async function getImageDimensions(imagePath: string): Promise<{ width: number; h
   }
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
-    const { stdout } = await execFileAsync('python', [scriptPath, 'dims', imagePath], {
+    const pyBin = await resolvePythonBinary();
+    const { stdout } = await execFileAsync(pyBin, [scriptPath, 'dims', imagePath], {
       timeout: 8000,
     });
     const parsed = JSON.parse(stdout.trim() || '{}');
@@ -268,8 +270,9 @@ async function extractOriginalCroppedDiagram(params: {
 
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
+    const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
-      'python',
+      pyBin,
       [scriptPath, 'crop_rect', rendered.pngPath, cropPath, String(x), String(y), String(w), String(h)],
       { timeout: 15000 }
     );
@@ -1522,7 +1525,8 @@ with zipfile.ZipFile(pptx_path, 'r') as zf:
 print(json.dumps({'slides': slides_out, 'images': images_out}))
 `;
 
-  const { stdout } = await execFileAsync('python3', ['-c', pyScript, params.pptxPath, assetDir], {
+  const pyBin = await resolvePythonBinary();
+  const { stdout } = await execFileAsync(pyBin, ['-c', pyScript, params.pptxPath, assetDir], {
     timeout: 25000,
     maxBuffer: 10 * 1024 * 1024,
   });
@@ -1609,42 +1613,72 @@ async function extractOriginalDiagramsFromUploadedPdf(params: {
     const figDesc = (match[2] || '').replace(/\s+/g, ' ').trim();
     const caption = `${figNum}${figDesc ? `: ${figDesc}` : ''}`;
 
-    const rendered = await renderPdfPageToAsset(params.pdfPath, params.sha256, page.pdfPage, 160);
-    if (!rendered) continue;
-
-    let imageUrl = rendered.imageUrl;
-    let width = rendered.width;
-    let height = rendered.height;
+    const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
+    const pyBin = await resolvePythonBinary();
+    const assetDir = resolveConfinedPath(CHATBOT_ASSETS_DIR, params.sha256);
+    fs.mkdirSync(assetDir, { recursive: true });
+    let imageUrl = '';
+    let width = 0;
+    let height = 0;
     let isFullPageFallback = true;
 
-    try {
-      const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
-      const { stdout } = await execFileAsync('python', [scriptPath, 'trim', rendered.pngPath], { timeout: 8000 });
-      const box = JSON.parse(stdout || '{}');
-      if (box.cw && box.ch && box.pw && box.ph) {
-        const pad = 28;
-        const x = Math.max(0, box.cx - pad);
-        const y = Math.max(0, box.cy - pad);
-        const w = Math.min(box.pw - x, box.cw + pad * 2);
-        const h = Math.min(box.ph - y, box.ch + pad * 2);
-        const cropFileName = `fig_p${page.pdfPage}.png`;
-        const assetDir = resolveConfinedPath(CHATBOT_ASSETS_DIR, params.sha256);
-        const cropPath = resolveConfinedPath(assetDir, cropFileName);
-        const { stdout: cropOut } = await execFileAsync(
-          'python',
-          [scriptPath, 'crop_rect', rendered.pngPath, cropPath, String(x), String(y), String(w), String(h)],
-          { timeout: 12000 }
-        );
-        const cropDims = JSON.parse(cropOut || '{}');
-        if (cropDims.width && cropDims.height && fs.existsSync(cropPath) && fs.statSync(cropPath).size > 1500) {
-          imageUrl = `/api/exam-intelligence/chatbot-assets/${params.sha256}/${cropFileName}`;
-          width = cropDims.width;
-          height = cropDims.height;
-          isFullPageFallback = h > box.ph * 0.72;
+    // Prefer tight rule-bracketed captioned figure crop first (produces exact Figure X.Y diagram, not full page!)
+    if (match[1]) {
+      const tightFileName = `crop_${page.pdfPage}_${match[1].replaceAll('.', '_')}.png`;
+      const tightPath = resolveConfinedPath(assetDir, tightFileName);
+      try {
+        if (!fs.existsSync(tightPath)) {
+          await execFileAsync(pyBin, [scriptPath, 'figure', params.pdfPath, String(page.pdfPage), match[1], tightPath], {
+            timeout: 12000,
+          });
         }
+        if (fs.existsSync(tightPath) && fs.statSync(tightPath).size > 1500) {
+          const tightDims = await getImageDimensions(tightPath);
+          if (tightDims.width > 120 && tightDims.height > 100) {
+            imageUrl = `/api/exam-intelligence/chatbot-assets/${params.sha256}/${tightFileName}`;
+            width = tightDims.width;
+            height = tightDims.height;
+            isFullPageFallback = false;
+          }
+        }
+      } catch {
+        // Fall through to rendered page trim fallback
       }
-    } catch {
-      // Keep full original page PNG fallback
+    }
+
+    if (!imageUrl) {
+      const rendered = await renderPdfPageToAsset(params.pdfPath, params.sha256, page.pdfPage, 160);
+      if (!rendered) continue;
+      imageUrl = rendered.imageUrl;
+      width = rendered.width;
+      height = rendered.height;
+      try {
+        const { stdout } = await execFileAsync(pyBin, [scriptPath, 'trim', rendered.pngPath], { timeout: 8000 });
+        const box = JSON.parse(stdout || '{}');
+        if (box.cw && box.ch && box.pw && box.ph) {
+          const pad = 28;
+          const x = Math.max(0, box.cx - pad);
+          const y = Math.max(0, box.cy - pad);
+          const w = Math.min(box.pw - x, box.cw + pad * 2);
+          const h = Math.min(box.ph - y, box.ch + pad * 2);
+          const cropFileName = `fig_p${page.pdfPage}.png`;
+          const cropPath = resolveConfinedPath(assetDir, cropFileName);
+          const { stdout: cropOut } = await execFileAsync(
+            pyBin,
+            [scriptPath, 'crop_rect', rendered.pngPath, cropPath, String(x), String(y), String(w), String(h)],
+            { timeout: 12000 }
+          );
+          const cropDims = JSON.parse(cropOut || '{}');
+          if (cropDims.width && cropDims.height && fs.existsSync(cropPath) && fs.statSync(cropPath).size > 1500) {
+            imageUrl = `/api/exam-intelligence/chatbot-assets/${params.sha256}/${cropFileName}`;
+            width = cropDims.width;
+            height = cropDims.height;
+            isFullPageFallback = h > box.ph * 0.72;
+          }
+        }
+      } catch {
+        // Keep full original page PNG fallback
+      }
     }
 
     diagrams.push({
@@ -2603,6 +2637,46 @@ export function deleteStudentSubjectTextbook(params: {
  * Retrieves an uploaded textbook/notes PDF binary for exact-page viewing in PdfCanvasViewerModal.
  * Enforces strict privacy for student-private textbooks.
  */
+export function getSubjectResourcePdfFile(
+  rawCode: string,
+  resourceId: string,
+  viewerId?: string,
+  viewerRole?: UserRole
+):
+  | { ok: true; filePath: string; fileName: string; sha256: string; pageCount: number }
+  | { ok: false; status: number; error: string } {
+  const normalizedCode = normalizeChatbotSubjectCode(rawCode);
+  if (!normalizedCode || !/^subres-[a-zA-Z0-9-]+$/.test(resourceId)) {
+    return { ok: false, status: 400, error: 'Invalid resource identifier.' };
+  }
+  const indexPath = resolveConfinedPath(SUBJECT_RESOURCES_DIR, `${normalizedCode}.json`);
+  const existing = (readJsonSafe<SubjectUploadedResource[]>(indexPath) || []).map(
+    normalizeStoredResource
+  );
+  const item = existing.find((r) => r.id === resourceId);
+  if (!item || item.fileType !== 'pdf') {
+    return { ok: false, status: 404, error: 'Subject PDF resource not found.' };
+  }
+  if (!resourceVisibleToUser(item, viewerId, viewerRole)) {
+    return {
+      ok: false,
+      status: 403,
+      error: 'This personal textbook is private to the student who uploaded it.',
+    };
+  }
+  const filePath = resolveConfinedPath(SUBJECT_RESOURCE_FILES_DIR, `${item.id}.pdf`);
+  if (!fs.existsSync(filePath)) {
+    return { ok: false, status: 404, error: 'Stored PDF binary not found.' };
+  }
+  return {
+    ok: true,
+    filePath,
+    fileName: item.downloadFileName || `${item.id}.pdf`,
+    sha256: item.sha256,
+    pageCount: item.pageCount,
+  };
+}
+
 export function getSubjectResourcePdfBinary(
   rawCode: string,
   resourceId: string,
@@ -3037,46 +3111,75 @@ RULES:
  */
 async function findCroppedFigure(query:string, resources:SubjectUploadedResource[], answer:SubjectChatAnswerPayload) {
   const parsed = parseStudentQuery(query);
-  if (!parsed.asksForDiagram) return [];
-  const words = parsed.keywords.filter(k=>!k.includes(' ') && k.length>=3);
-  const candidates = [];
+  const schemeRequestsDiagram = Boolean(
+    answer.matchedScheme &&
+    /\b(fig(?:ure)?|diagram|sketch|draw|chart)\b/i.test(
+      [answer.matchedScheme.questionText, ...answer.matchedScheme.officialPoints].join(' ')
+    )
+  );
+  if (!parsed.asksForDiagram && !schemeRequestsDiagram) return [];
+  const schemeKeywords = extractDomainKeywords(
+    [
+      answer.matchedScheme?.questionText || '',
+      ...(answer.matchedScheme?.officialPoints || []),
+    ].join(' ')
+  );
+  const words = Array.from(new Set([
+    ...parsed.keywords.filter(k => !k.includes(' ') && k.length >= 3),
+    ...schemeKeywords.filter(k => !k.includes(' ') && k.length >= 3),
+  ]));
+  // Only enforce strict digit matching on real technical/protocol/figure identifiers (e.g. ipv6, 24.10, v4),
+  // NOT on exam question numbers or marks like Q8(a), 8, 4, 2025, 2026.
+  const isExamMetaToken = (w: string) =>
+    /^q\d+[a-z]?$/i.test(w) || /^(?:20\d{2}|[1-9]\d?m?|0\d)$/i.test(w);
+  const strictTechDigits = words.filter(w => /\d/.test(w) && !isExamMetaToken(w) && /[a-z]|\./i.test(w));
+
+  const candidates: Array<{resource: SubjectUploadedResource; page: SubjectResourcePageChunk; caption: string; number: string; score: number}> = [];
+  const pyBin = await resolvePythonBinary();
   for (const resource of resources) {
-    if (!/^subres-[a-zA-Z0-9-]+$/.test(resource.id) || resource.fileType!=='pdf' || !SAFE_HASH_RE.test(resource.sha256)) continue;
-    const cited = answer.citations.filter(c=>c.pdfUrl===resource.pdfUrl && c.pdfPage);
-    if (!cited.length) continue;
+    if (!/^subres-[a-zA-Z0-9-]+$/.test(resource.id) || resource.fileType !== 'pdf' || !SAFE_HASH_RE.test(resource.sha256)) continue;
+    const cited = answer.citations.filter(c => c.pdfUrl === resource.pdfUrl && c.pdfPage);
     for (const page of resource.pages) {
-      if (!cited.some(c=>Math.abs(c.pdfPage!-page.pdfPage)<=2)) continue;
-      for (const match of page.text.matchAll(/^Fig(?:ure)?\.?\s*(\d+(?:\.\d+)*)\s+([^\n]{3,120})$/gmi)) {
-        const caption = match[0].trim();
-        const terms = extractDomainKeywords(match[2]);
-        const hits = words.filter(k=>terms.includes(k));
-        if (!hits.length || words.some(w=>/\d/.test(w) && !terms.includes(w))) continue;
-        if (hits.length<2 && !hits.some(k=>/\d/.test(k) || k.length>=6)) continue;
-        const score = hits.length*10 + Number(cited.some(c=>c.pdfPage===page.pdfPage))*4
-          - Number(/header/i.test(query) && /payload/i.test(caption))*6;
-        candidates.push({resource,page,caption,number:match[1],score});
+      const nearCited = cited.some(c => Math.abs(c.pdfPage! - page.pdfPage) <= 2);
+      if (cited.length > 0 && !nearCited) continue;
+      // Match both single-line ("Figure 24.10 Connection establishment...") and two-line ("Figure 24.10\nConnection establishment...") captions
+      for (const match of page.text.matchAll(/(?:^|\n)\s*Fig(?:ure)?\.?\s*(\d+(?:\.\d+)*)\s*[:\-–—.]?\s*\n?\s*([^\n]{3,140})/gi)) {
+        const number = match[1];
+        const desc = match[2].trim();
+        const caption = `Figure ${number} ${desc}`;
+        const terms = extractDomainKeywords(`${number} ${desc}`);
+        const hits = words.filter(k => terms.includes(k));
+        if (!hits.length) continue;
+        if (strictTechDigits.some(w => !terms.includes(w) && !number.startsWith(w))) continue;
+        if (hits.length < 2 && !hits.some(k => /\d/.test(k) || k.length >= 6)) continue;
+        const score = hits.length * 10
+          + Number(cited.some(c => c.pdfPage === page.pdfPage)) * 6
+          + Number(nearCited) * 3
+          - Number(/header/i.test(query) && /payload/i.test(caption)) * 6;
+        candidates.push({ resource, page, caption, number, score });
       }
     }
   }
-  for (const {resource:r,page,caption,number} of candidates.sort((a,b)=>b.score-a.score).slice(0,2)) {
-    const file = 'crop_'+page.pdfPage+'_'+number.replaceAll('.','_')+'.png';
-    const dir = resolveConfinedPath(CHATBOT_ASSETS_DIR,r.sha256);
-    const out = resolveConfinedPath(dir,file);
+  for (const { resource: r, page, caption, number } of candidates.sort((a, b) => b.score - a.score).slice(0, 3)) {
+    const file = 'crop_' + page.pdfPage + '_' + number.replaceAll('.', '_') + '.png';
+    const dir = resolveConfinedPath(CHATBOT_ASSETS_DIR, r.sha256);
+    const out = resolveConfinedPath(dir, file);
+    const srcPdf = resolveConfinedPath(SUBJECT_RESOURCE_FILES_DIR, r.id + '.pdf');
+    if (!fs.existsSync(srcPdf)) continue;
     try {
-      fs.mkdirSync(dir,{recursive:true});
+      fs.mkdirSync(dir, { recursive: true });
       if (!fs.existsSync(out)) {
-        await execFileAsync('python',[path.resolve('src/lib/pdfHelper.py'),'figure',
-          resolveConfinedPath(SUBJECT_RESOURCE_FILES_DIR,r.id+'.pdf'),String(page.pdfPage),number,out],{timeout:12000});
+        await execFileAsync(pyBin, [path.resolve('src/lib/pdfHelper.py'), 'figure', srcPdf, String(page.pdfPage), number, out], { timeout: 12000 });
       }
       if (!fs.existsSync(out)) continue;
       const dims = await getImageDimensions(out);
       if (!dims.width || !dims.height) continue;
-      const diagram:SubjectExtractedDiagram = {
-        id:'crop-'+r.id+'-'+number,subjectCode:r.subjectCode,title:caption,caption,sourceKind:r.kind,
-        sourceTitle:r.title,sourceLabel:resolveUploadSourceLabel(r),pdfPage:page.pdfPage,printedPage:page.printedPage,
-        imageUrl:'/api/exam-intelligence/chatbot-assets/'+r.sha256+'/'+file,...dims,isFullPageFallback:false,
-        extractionNote:'Cropped from the captioned textbook figure.',sourcePdfUrl:r.pdfUrl,downloadFileName:r.downloadFileName,
-        keywords:extractDomainKeywords(caption),topicTags:[],
+      const diagram: SubjectExtractedDiagram = {
+        id: 'crop-' + r.id + '-' + number, subjectCode: r.subjectCode, title: caption, caption, sourceKind: r.kind,
+        sourceTitle: r.title, sourceLabel: resolveUploadSourceLabel(r), pdfPage: page.pdfPage, printedPage: page.printedPage,
+        imageUrl: '/api/exam-intelligence/chatbot-assets/' + r.sha256 + '/' + file, ...dims, isFullPageFallback: false,
+        extractionNote: 'Exact original figure cropped from the captioned textbook page.', sourcePdfUrl: r.pdfUrl, downloadFileName: r.downloadFileName,
+        keywords: extractDomainKeywords(caption), topicTags: [],
       };
       return [diagram];
     } catch { continue; }

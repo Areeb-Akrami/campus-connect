@@ -121,7 +121,11 @@ export function registerGnani(app: Express) {
     }
     const id = createHash('sha256').update(text).digest('hex');
     const hit = cache.get(id);
-    if (hit) return res.type('audio/wav').send(hit);
+    if (hit) {
+      res.set('Content-Length', String(hit.length));
+      res.set('X-Gnani-Audio-Bytes', String(hit.length));
+      return res.type('audio/wav').send(hit);
+    }
     if (busy) {
       return res.status(409).json({ code: 'GNANI_BUSY', error: 'Audio synthesis is already running. Wait a moment and tap Replay.' });
     }
@@ -151,6 +155,8 @@ export function registerGnani(app: Express) {
       const audio = gnaniWav(await upstream.text());
       if (cache.size >= 4) cache.delete(cache.keys().next().value!);
       cache.set(id, audio);
+      res.set('Content-Length', String(audio.length));
+      res.set('X-Gnani-Audio-Bytes', String(audio.length));
       return res.type('audio/wav').send(audio);
     } catch (err) {
       const isTimeout = err instanceof Error && err.name === 'TimeoutError';

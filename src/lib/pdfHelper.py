@@ -195,6 +195,41 @@ def extract_pages_batch(pdf_path: str, start_page: int, end_page: int, include_g
     finally:
         doc.close()
 
+def extract_lines_batch(pdf_path: str, start_page: int, end_page: int):
+    """Extract horizontal reading-order lines by clustering words on baseline y (preserves VTU Q.1/a./marks tables)."""
+    doc = pymupdf.open(pdf_path)
+    try:
+        total = len(doc)
+        lo = max(1, start_page)
+        hi = min(total, end_page)
+        out_pages = []
+        for pno in range(lo, hi + 1):
+            page = doc.load_page(pno - 1)
+            words = page.get_text("words") or []
+            rows = []
+            for w in sorted(words, key=lambda t: (round((t[1] + t[3]) / 2.0, 1), t[0])):
+                yc = (w[1] + w[3]) / 2.0
+                if rows and abs(yc - rows[-1][0]) <= 3.5:
+                    rows[-1][1].append(w)
+                    rows[-1][0] = sum((x[1] + x[3]) / 2.0 for x in rows[-1][1]) / len(rows[-1][1])
+                else:
+                    rows.append([yc, [w]])
+            lines = []
+            for _, ws in rows:
+                ws.sort(key=lambda t: t[0])
+                line = " ".join(t[4] for t in ws).strip()
+                if line:
+                    lines.append(line)
+            out_pages.append({
+                "pdfPage": pno,
+                "text": "\n".join(lines),
+                "imageCount": 0,
+                "vectorPathCount": 0,
+            })
+        print(json.dumps({"totalPages": total, "pages": out_pages}, ensure_ascii=False))
+    finally:
+        doc.close()
+
 def get_pdf_info(pdf_path: str):
     doc = pymupdf.open(pdf_path)
     try:
@@ -210,6 +245,8 @@ def main():
     cmd = sys.argv[1]
     if cmd == "info":
         get_pdf_info(sys.argv[2])
+    elif cmd == "extract_lines":
+        extract_lines_batch(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
     elif cmd == "extract_batch":
         inc_g = (sys.argv[5] != "0") if len(sys.argv) > 5 else True
         extract_pages_batch(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), inc_g)

@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { loadPdfJsLazy } from './pdfRuntime.ts';
+import { loadPdfJsLazy, resolvePythonBinary } from './pdfRuntime.ts';
 import {
   classifyPdfPageType,
   isExerciseOrQuizPage,
@@ -266,8 +266,9 @@ export async function renderPdfPageToPng(
   fs.mkdirSync(path.dirname(outPngPath), { recursive: true });
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
+    const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
-      'python',
+      pyBin,
       [scriptPath, 'render', pdfPath, String(pdfPage), outPngPath, String(dpi)],
       { timeout: 35000 }
     );
@@ -303,7 +304,8 @@ export async function getImageDimensions(
 ): Promise<{ width: number; height: number }> {
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
-    const { stdout } = await execFileAsync('python', [scriptPath, 'dims', imagePath], {
+    const pyBin = await resolvePythonBinary();
+    const { stdout } = await execFileAsync(pyBin, [scriptPath, 'dims', imagePath], {
       timeout: 8000,
     });
     const parsed = JSON.parse(stdout.trim());
@@ -992,8 +994,9 @@ async function refineBboxWithImageTrim(
 
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
+    const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
-      'python',
+      pyBin,
       [scriptPath, 'trim', pngPath, String(x), String(y), String(w), String(h)],
       { timeout: 8000 }
     );
@@ -1082,8 +1085,9 @@ export async function cropFigureFromPng(params: {
 
   const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
   try {
+    const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
-      'python',
+      pyBin,
       [scriptPath, 'crop_rect', params.pagePngPath, params.outFigurePath, String(x), String(y), String(w), String(h)],
       { timeout: 15000 }
     );

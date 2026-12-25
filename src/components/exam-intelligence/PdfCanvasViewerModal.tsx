@@ -119,48 +119,14 @@ export const PdfCanvasViewerModal: React.FC<PdfCanvasViewerModalProps> = ({
       pdfDocRef.current = null;
 
       try {
-        const res = await fetch(docTarget.pdfUrl, {
-          signal: abortController.signal,
-          credentials: 'same-origin',
-          headers: { Accept: 'application/pdf' },
-        });
-        if (!res.ok) {
-          let detail = `Unable to load PDF (HTTP ${res.status}).`;
-          try {
-            const errJson = await res.json();
-            if (errJson?.error) detail = String(errJson.error);
-          } catch {
-            // Non-JSON response
-          }
-          throw new Error(detail);
-        }
-
-        const contentType = (res.headers.get('content-type') || '').toLowerCase();
-        if (!contentType.includes('application/pdf') && !contentType.includes('application/octet-stream')) {
-          throw new Error(`Unexpected response type (${contentType || 'unknown'}). Expected a PDF file.`);
-        }
-
-        const shaHeader = res.headers.get('X-PDF-SHA256');
-        if (shaHeader && !cancelled) {
-          fullSha256Ref.current = shaHeader;
-          setSha256Prefix(shaHeader.slice(0, 12));
-        }
-
-        const arrayBuffer = await res.arrayBuffer();
-        if (cancelled) return;
-
-        // Retain an independent un-detached copy for Download PDF (PDF.js transfers its worker buffer)
-        const preservedBytes = new Uint8Array(arrayBuffer.slice(0));
-        const check = validatePdfBinary(preservedBytes);
-        if (!check.valid) {
-          throw new Error(check.reason || 'Retrieved file is not a valid PDF document.');
-        }
-        verifiedPdfBytesRef.current = preservedBytes;
-
-        const workerBytes = new Uint8Array(arrayBuffer);
+        // Use HTTP Range loading directly through PDF.js so large PDFs render page 1 promptly without buffering the whole file in RAM
         const loadingTask = pdfjsLib.getDocument({
-          data: workerBytes,
+          url: docTarget.pdfUrl,
+          withCredentials: true,
           useSystemFonts: true,
+          disableAutoFetch: true,
+          disableStream: true,
+          rangeChunkSize: 262144,
         });
         loadingTaskRef.current = loadingTask;
         const pdf = await loadingTask.promise;
@@ -177,13 +143,74 @@ export const PdfCanvasViewerModal: React.FC<PdfCanvasViewerModalProps> = ({
         );
         setCurrentPage(startPage);
         setPageInput(String(startPage));
-      } catch (err) {
-        if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
-        setError(
-          err instanceof Error
-            ? err.message
-            : 'Unable to render this PDF inside CampusConnect.'
-        );
+      } catch (rangeErr) {
+        if (cancelled || (rangeErr instanceof Error && rangeErr.name === 'AbortError')) return;
+        // Fallback for endpoints that do not support byte ranges or return structured JSON errors
+        try {
+          const res = await fetch(docTarget.pdfUrl, {
+            signal: abortController.signal,
+            credentials: 'same-origin',
+            headers: { Accept: 'application/pdf' },
+          });
+          if (!res.ok) {
+            let detail = `Unable to load PDF (HTTP ${res.status}).`;
+            try {
+              const errJson = await res.json();
+              if (errJson?.error) detail = String(errJson.error);
+            } catch {
+              // Non-JSON response
+            }
+            throw new Error(detail);
+          }
+
+          const contentType = (res.headers.get('content-type') || '').toLowerCase();
+          if (!contentType.includes('application/pdf') && !contentType.includes('application/octet-stream')) {
+            throw new Error(`Unexpected response type (${contentType || 'unknown'}). Expected a PDF file.`);
+          }
+
+          const shaHeader = res.headers.get('X-PDF-SHA256');
+          if (shaHeader && !cancelled) {
+            fullSha256Ref.current = shaHeader;
+            setSha256Prefix(shaHeader.slice(0, 12));
+          }
+
+          const arrayBuffer = await res.arrayBuffer();
+          if (cancelled) return;
+
+          const preservedBytes = new Uint8Array(arrayBuffer.slice(0));
+          const check = validatePdfBinary(preservedBytes);
+          if (!check.valid) {
+            throw new Error(check.reason || 'Retrieved file is not a valid PDF document.');
+          }
+          verifiedPdfBytesRef.current = preservedBytes;
+
+          const loadingTask = pdfjsLib.getDocument({
+            data: new Uint8Array(arrayBuffer),
+            useSystemFonts: true,
+          });
+          loadingTaskRef.current = loadingTask;
+          const pdf = await loadingTask.promise;
+          if (cancelled) {
+            await loadingTask.destroy();
+            return;
+          }
+
+          pdfDocRef.current = pdf;
+          setNumPages(pdf.numPages);
+          const startPage = Math.max(
+            1,
+            Math.min(pdf.numPages, Math.floor(docTarget.initialPage || 1))
+          );
+          setCurrentPage(startPage);
+          setPageInput(String(startPage));
+        } catch (err) {
+          if (cancelled || (err instanceof Error && err.name === 'AbortError')) return;
+          setError(
+            err instanceof Error
+              ? err.message
+              : 'Unable to render this PDF inside CampusConnect.'
+          );
+        }
       } finally {
         if (!cancelled) setLoading(false);
       }

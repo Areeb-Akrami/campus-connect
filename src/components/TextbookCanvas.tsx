@@ -129,7 +129,7 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
       url: '/api/documents/' + encodeURIComponent(doc.id) + '/pdf',
       cMapUrl:"/api/pdf-viewer-assets/cmaps/",cMapPacked:true,standardFontDataUrl:"/api/pdf-viewer-assets/standard_fonts/",
       wasmUrl:"/api/pdf-viewer-assets/wasm/",iccUrl:"/api/pdf-viewer-assets/iccs/",
-      disableAutoFetch: true, disableStream: true, rangeChunkSize: 131072,
+      disableAutoFetch: true, disableStream: true, rangeChunkSize: 524288,
     });
     task.promise.then(file => { if (!disposed) setPdf(file); }).catch(e => {
       if (disposed) return;

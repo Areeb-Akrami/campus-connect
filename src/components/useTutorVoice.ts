@@ -86,6 +86,8 @@ export function useTutorVoice(scope: string, setQuestion: React.Dispatch<React.S
   }, [browserSpeech]);
   const kokoro = hasKokoro && preferKokoro;
   const audio = useRef<AudioContext | null>(null);
+  const htmlAudio = useRef<HTMLAudioElement | null>(null);
+  const htmlAudioUrl = useRef<string | null>(null);
   const lessonAudio = useRef<AudioContext | null>(null);
   const releaseLesson = useCallback(()=>{
     const context = lessonAudio.current;
@@ -135,6 +137,20 @@ export function useTutorVoice(scope: string, setQuestion: React.Dispatch<React.S
     synthesis.current = null;
     if (audio.current) void audio.current.close().catch(() => {});
     audio.current = null;
+    if (htmlAudio.current) {
+      try {
+        htmlAudio.current.onended = null;
+        htmlAudio.current.onerror = null;
+        htmlAudio.current.pause();
+        htmlAudio.current.removeAttribute('src');
+        htmlAudio.current.load();
+      } catch { /* ignore */ }
+      htmlAudio.current = null;
+    }
+    if (htmlAudioUrl.current) {
+      try { URL.revokeObjectURL(htmlAudioUrl.current); } catch { /* ignore */ }
+      htmlAudioUrl.current = null;
+    }
     if (activeLocal.current) disconnect();
     window.clearTimeout(timeout.current);
     if (speech.current) {
@@ -215,79 +231,173 @@ export function useTutorVoice(scope: string, setQuestion: React.Dispatch<React.S
     const excerpt = script.length > 1200 ? script.slice(0, 1197).replace(/\s+\S*$/, '') + '…' : script;
     if (!excerpt) return;
     setPlaying(id);
-    let message = 'Gnani unavailable. Use Play latest reply for free speech.';
+    let message = 'Gnani TTS unavailable. Use Play latest reply for free browser voice.';
     try {
       const useVideo = localEnabled.current;
       activeLocal.current = useVideo;
       const client = useVideo ? session.current ?? await connect() : null;
       if (current !== turn.current) return;
-      const context = client ? null : lessonAudio.current ?? new AudioContext();
-      audio.current = context === lessonAudio.current ? null : context;
+      let context: AudioContext | null = null;
+      if (!client && window.AudioContext) {
+        try {
+          context = lessonAudio.current ?? new AudioContext();
+          audio.current = context === lessonAudio.current ? null : context;
+        } catch {
+          context = null;
+        }
+      }
       if (context && context.state !== 'running') {
-        await Promise.race([context.resume(),new Promise(resolve=>setTimeout(resolve,1200))]);
-        if (String(context.state)!=='running') throw new Error('Playback blocked');
+        await Promise.race([context.resume().catch(() => undefined), new Promise(resolve => setTimeout(resolve, 1200))]);
       }
       controller.signal.throwIfAborted();
-      const response = await fetch('/api/tutor/gnani', {
-        method: 'POST', headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ text: excerpt }), signal: controller.signal,
-      });
-      if (response.status === 503) message = 'Gnani needs a server key. Free playback is available.';
-      if (response.status === 429) message = 'Gnani usage limit reached. Use free playback.';
+      let response: Response;
+      try {
+        response = await fetch('/api/tutor/gnani', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          credentials: 'same-origin',
+          body: JSON.stringify({ text: excerpt }),
+          signal: controller.signal,
+        });
+      } catch (fetchErr) {
+        if (controller.signal.aborted) throw fetchErr;
+        message = 'Network error reaching /api/tutor/gnani. Check your connection and retry.';
+        throw fetchErr;
+      }
       if (!response.ok) {
+        if (response.status === 503) message = 'GNANI_API_KEY is missing on the server. Free browser playback is available.';
+        else if (response.status === 429) message = 'Gnani credits exhausted or rate limited. Use free browser playback.';
+        else if (response.status === 403 || response.status === 401) message = 'Session expired. Refresh and sign in again to play Gnani audio.';
+        else if (response.status === 409) message = 'Audio is already generating. Wait a second and tap Replay.';
         try {
-          const errData = await response.json() as { error?: string };
+          const errData = await response.json() as { error?: string; code?: string };
           if (errData?.error) message = errData.error;
         } catch {
-          if (response.status === 403) message = 'Session expired. Refresh and sign in again to play Gnani audio.';
-          else if (response.status === 409) message = 'Audio is already generating. Wait a second and tap Replay.';
+          // Keep status-specific message above
         }
+        throw new Error(message);
+      }
+      const contentType = (response.headers.get('content-type') || '').toLowerCase();
+      if (!contentType.includes('audio/') && !contentType.includes('application/octet-stream')) {
+        message = `Gnani returned unexpected content type (${contentType || 'unknown'}). Use free browser voice.`;
         throw new Error(message);
       }
       const bytes = await response.arrayBuffer();
       controller.signal.throwIfAborted();
+      if (bytes.byteLength <= 44) {
+        message = 'Gnani returned empty audio data. Try again or use free browser voice.';
+        throw new Error(message);
+      }
+      const sig = new Uint8Array(bytes, 0, 12);
+      const isRiffWave =
+        sig[0] === 0x52 && sig[1] === 0x49 && sig[2] === 0x46 && sig[3] === 0x46 &&
+        sig[8] === 0x57 && sig[9] === 0x41 && sig[10] === 0x56 && sig[11] === 0x45;
+      if (!isRiffWave) {
+        message = 'Gnani returned invalid WAV audio bytes. Use free browser voice.';
+        throw new Error(message);
+      }
+
       if (client) {
         await client.speak([], () => setSpeaking(true), bytes);
-      } else if (context) {
-        const source = context.createBufferSource();
-        source.buffer = await context.decodeAudioData(bytes);
-        controller.signal.throwIfAborted();
-        source.connect(context.destination);
-        setSpeaking(true);
-        await new Promise<void>(resolve => {
-          source.onended = () => resolve();
-          controller.signal.addEventListener('abort', () => {
-            source.onended=null;
-            try { source.stop(); } catch {}
-            resolve();
-          }, { once: true });
-          source.start();
-        });
+      } else {
+        let playedViaWebAudio = false;
+        if (context && context.state === 'running') {
+          try {
+            const decoded = await context.decodeAudioData(bytes.slice(0));
+            controller.signal.throwIfAborted();
+            const source = context.createBufferSource();
+            source.buffer = decoded;
+            source.connect(context.destination);
+            setSpeaking(true);
+            playedViaWebAudio = true;
+            await new Promise<void>(resolve => {
+              source.onended = () => resolve();
+              controller.signal.addEventListener('abort', () => {
+                source.onended = null;
+                try { source.stop(); } catch {}
+                resolve();
+              }, { once: true });
+              source.start();
+            });
+          } catch (decodeErr) {
+            if (controller.signal.aborted) throw decodeErr;
+            message = 'Browser could not decode Gnani WAV via Web Audio. Trying HTML audio…';
+          }
+        }
+        if (!playedViaWebAudio) {
+          controller.signal.throwIfAborted();
+          const blob = new Blob([bytes], { type: 'audio/wav' });
+          const blobUrl = URL.createObjectURL(blob);
+          htmlAudioUrl.current = blobUrl;
+          const el = new Audio(blobUrl);
+          el.preload = 'auto';
+          htmlAudio.current = el;
+          await new Promise<void>((resolve, reject) => {
+            const onAbort = () => {
+              el.onended = null;
+              el.onerror = null;
+              try { el.pause(); } catch {}
+              resolve();
+            };
+            controller.signal.addEventListener('abort', onAbort, { once: true });
+            el.onended = () => {
+              controller.signal.removeEventListener('abort', onAbort);
+              resolve();
+            };
+            el.onerror = () => {
+              controller.signal.removeEventListener('abort', onAbort);
+              message = 'Browser could not decode the returned audio file. Use free browser voice.';
+              reject(new Error(message));
+            };
+            el.play().then(() => {
+              setSpeaking(true);
+            }).catch((playErr: unknown) => {
+              controller.signal.removeEventListener('abort', onAbort);
+              const name = playErr instanceof Error ? playErr.name : '';
+              if (name === 'NotAllowedError') {
+                message = 'Browser blocked audio autoplay. Tap Gnani voice preview again to play.';
+              } else if (name === 'NotSupportedError') {
+                message = 'Browser does not support decoding this WAV audio. Use free browser voice.';
+              } else {
+                message = playErr instanceof Error && playErr.message
+                  ? `Audio playback failed: ${playErr.message}`
+                  : 'Audio playback failed in this browser. Tap Gnani voice preview again.';
+              }
+              reject(new Error(message));
+            });
+          });
+        }
       }
       if (current === turn.current) {
         activeLocal.current = false;
         stop();
         if (script !== excerpt) setNotice('Gnani preview finished. Free playback reads the full answer.');
       }
-    } catch {
+    } catch (err) {
       if (current !== turn.current) return;
+      const errMsg = message || (err instanceof Error ? err.message : 'Gnani playback failed.');
       stop();
       if (conversation && browserSpeech) {
-        void play(id, text);
+        void play(id, text, `${errMsg} Switched to browser speech.`);
         return;
       }
-      setNotice(message);
+      setNotice(errMsg);
     }
   }
 
-  async function play(id: string, text: string) {
+  async function play(id: string, text: string, fallbackNotice?: string) {
     stop();
+    if (fallbackNotice) setNotice(fallbackNotice);
     const chunks = spokenChunks(text);
-    function failed() {
+    function failed(reason?: string) {
       stop();
-      setNotice('Audio unavailable. Read the answer above or try Replay.');
+      setNotice(
+        reason
+          ? `Audio playback failed (${reason}). Read the answer above or tap Play latest reply.`
+          : 'Audio unavailable. Read the answer above or try Replay.'
+      );
     }
-    if (!chunks.length) return failed();
+    if (!chunks.length) return failed('no speakable text');
     setPlaying(id);
     if (localEnabled.current) {
       const current = turn.current;
@@ -399,7 +509,12 @@ export function useTutorVoice(scope: string, setQuestion: React.Dispatch<React.S
         utterance.onstart = utterance.onboundary = () => {
           if (speech.current === utterance) setSpeaking(true);
         };
-        utterance.onerror = () => { if (speech.current === utterance) failed(); };
+        utterance.onerror = (ev) => {
+          if (speech.current === utterance) {
+            const code = ev?.error || 'synthesis-failed';
+            failed(code === 'not-allowed' ? 'browser blocked autoplay' : code);
+          }
+        };
         utterance.onend = () => {
           if (speech.current !== utterance) return;
           window.clearTimeout(timeout.current);

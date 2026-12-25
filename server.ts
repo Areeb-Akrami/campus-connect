@@ -1,11 +1,11 @@
-import {saveOriginalPdf,serveStoredOriginal,deleteOriginalPdf} from './src/lib/originalPdfStore.ts';
+import { saveOriginalPdf, serveStoredOriginal, deleteOriginalPdf } from './src/lib/originalPdfStore.ts';
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
-import {createInterface} from 'node:readline';
-import {fileURLToPath} from 'node:url';
-import {buildPassagesFromText,detectPrintedPage} from './src/lib/pdfPipeline.ts';
+import { createInterface } from 'node:readline';
+import { fileURLToPath } from 'node:url';
+import { buildPassagesFromText, detectPrintedPage } from './src/lib/pdfPipeline.ts';
 import type { PdfExtractionResult } from './src/lib/pdfPipeline.ts';
-import {gzipSync} from 'node:zlib';
+import { gzipSync } from 'node:zlib';
 import { CampusAccounts, protectAccounts, visibleState } from './src/lib/campusAccounts.ts';
 import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
@@ -158,6 +158,7 @@ import {
   deleteStudentSubjectTextbook,
   getSubjectChatbotInventory,
   getSubjectResourcePdfBinary,
+  getSubjectResourcePdfFile,
   getSubjectResourceStatus,
   processSubjectResourceInBackground,
   resolveChatbotAssetFile,
@@ -428,12 +429,12 @@ function sanitizeLoadedState(parsed: CampusStateSnapshot): CampusStateSnapshot {
   return parsed;
 }
 
-const hosted=process.env.NODE_ENV==='production';
-if(hosted) fs.mkdirSync(DATA_DIR,{recursive:true});
-const accounts=hosted ? new CampusAccounts(path.join(DATA_DIR,'campus.sqlite')) : undefined;
+const hosted = process.env.NODE_ENV === 'production';
+if (hosted) fs.mkdirSync(DATA_DIR, { recursive: true });
+const accounts = hosted ? new CampusAccounts(path.join(DATA_DIR, 'campus.sqlite')) : undefined;
 function loadState(): CampusStateSnapshot {
   try {
-    const raw=accounts?.read() ?? (fs.existsSync(DATA_FILE)?fs.readFileSync(DATA_FILE,'utf-8'):undefined);
+    const raw = accounts?.read() ?? (fs.existsSync(DATA_FILE) ? fs.readFileSync(DATA_FILE, 'utf-8') : undefined);
     if (raw) {
       const parsed = JSON.parse(raw) as CampusStateSnapshot;
       if (parsed && Array.isArray(parsed.documents) && Array.isArray(parsed.users)) {
@@ -441,7 +442,7 @@ function loadState(): CampusStateSnapshot {
       }
     }
   } catch (err) {
-    if(hosted) throw err;
+    if (hosted) throw err;
     console.warn('Resetting local store from seed data:', err);
   }
   return createInitialCampusState();
@@ -450,7 +451,7 @@ function loadState(): CampusStateSnapshot {
 let state: CampusStateSnapshot = loadState();
 
 function persistState(): void {
-  if(accounts) {
+  if (accounts) {
     accounts.save(state);
   } else {
     try {
@@ -739,115 +740,119 @@ export async function startServer() {
 
   const app = express();
   if (phoneDemo) {
-    const gates = new Map<string,ReturnType<typeof express>>();
-    app.use((req,res,next)=>{
-      const host=req.headers.host || '';
-      if(!/^[a-z0-9-]+\.((app\.)?lhr\.life|free\.pinggy\.net|run\.pinggy-free\.link)$/.test(host)) return res.sendStatus(403);
-      if(!gates.has(host)){
-        if(gates.size>=5)return res.sendStatus(403);
-        const gate=express();
-        privateDeployment(gate,{...process.env,NODE_ENV:'production',CAMPUS_ORIGIN:'https://'+host});
-        gates.set(host,gate);
+    const gates = new Map<string, ReturnType<typeof express>>();
+    app.use((req, res, next) => {
+      const host = req.headers.host || '';
+      if (!/^[a-z0-9-]+\.((app\.)?lhr\.life|free\.pinggy\.net|run\.pinggy-free\.link)$/.test(host)) return res.sendStatus(403);
+      if (!gates.has(host)) {
+        if (gates.size >= 5) return res.sendStatus(403);
+        const gate = express();
+        privateDeployment(gate, { ...process.env, NODE_ENV: 'production', CAMPUS_ORIGIN: 'https://' + host });
+        gates.set(host, gate);
       }
       // The loopback-only SSH relay terminates TLS and can omit the scheme.
-      res.set('Strict-Transport-Security','max-age=3600');
-      if(!req.headers['x-forwarded-proto'])req.headers['x-forwarded-proto']='https';
-      gates.get(host)!(req,res,next);
+      res.set('Strict-Transport-Security', 'max-age=3600');
+      if (!req.headers['x-forwarded-proto']) req.headers['x-forwarded-proto'] = 'https';
+      gates.get(host)!(req, res, next);
     });
-    app.get('/',(_req,res)=>res.redirect('/student?tab=library'));
-    const compressed=new Map<string,Buffer>();
-    app.get('/assets/:file',(req,res,next)=>{
-      const name=req.params.file;
-      if(!/^[\w.-]+\.(js|mjs|css)$/.test(name)||!req.acceptsEncodings('gzip'))return next();
-      const file=path.resolve('dist/assets',name);
-      if(!fs.existsSync(file))return next();
-      if(!compressed.has(name))compressed.set(name,gzipSync(fs.readFileSync(file)));
-      res.vary('Accept-Encoding').set('Content-Encoding','gzip').type(path.extname(name)).send(compressed.get(name));
+    app.get('/', (_req, res) => res.redirect('/student?tab=library'));
+    const compressed = new Map<string, Buffer>();
+    app.get('/assets/:file', (req, res, next) => {
+      const name = req.params.file;
+      if (!/^[\w.-]+\.(js|mjs|css)$/.test(name) || !req.acceptsEncodings('gzip')) return next();
+      const file = path.resolve('dist/assets', name);
+      if (!fs.existsSync(file)) return next();
+      if (!compressed.has(name)) compressed.set(name, gzipSync(fs.readFileSync(file)));
+      res.vary('Accept-Encoding').set('Content-Encoding', 'gzip').type(path.extname(name)).send(compressed.get(name));
     });
-    app.use('/api',(req,res,next)=>{
-      if(/^\/(state|documents\/upload\/(init|[\w-]+\/(chunk|complete))|documents\/[\w-]+\/(pdf|pages\/\d+\/image|figures\/[\w.-]+)|ai\/(ask|paper-questions|health|providers))$/.test(req.path))return next();
+    app.use('/api', (req, res, next) => {
+      if (/^\/(state|documents\/upload\/(init|[\w-]+\/(chunk|complete))|documents\/[\w-]+\/(pdf|pages\/\d+\/image|figures\/[\w.-]+)|ai\/(ask|paper-questions|health|providers))$/.test(req.path)) return next();
       res.sendStatus(404);
     });
-  } else privateDeployment(app,process.env,!!accounts);
-  const networks=state.subjects.find(subject=>subject.code==='BCS502' && /networks/i.test(subject.title)) ?? state.subjects.find(subject=>subject.code==='CS503' && /networks/i.test(subject.title));
-  if(networks)for(const doc of state.documents){
-    if(doc.subjectCode==='CS501' && /computer network/i.test(doc.originalFileName || doc.title)){
-      doc.subjectId=networks.id;
-      doc.subjectCode=networks.code;
-      doc.semesterNumber=networks.semesterNumber;
+  } else privateDeployment(app, process.env, !!accounts);
+  const networks = state.subjects.find(subject => subject.code === 'BCS502' && /networks/i.test(subject.title)) ?? state.subjects.find(subject => subject.code === 'CS503' && /networks/i.test(subject.title));
+  if (networks) for (const doc of state.documents) {
+    if (doc.subjectCode === 'CS501' && /computer network/i.test(doc.originalFileName || doc.title)) {
+      doc.subjectId = networks.id;
+      doc.subjectCode = networks.code;
+      doc.semesterNumber = networks.semesterNumber;
     }
   }
   const SAFE_ID_RE = /^(?!\.{1,2}$)[a-zA-Z0-9._-]+$/;
-  app.use('/api/ai/ask', express.json({limit:'61mb'}));
+  app.use('/api/ai/ask', express.json({ limit: '61mb' }));
   app.use(express.json({ limit: '10mb' }));
-  if(accounts) {
-    await protectAccounts(app,accounts,state);
+  if (accounts) {
+    await protectAccounts(app, accounts, state);
     persistState();
   }
   registerKokoro(app);
   registerGnani(app);
   registerAvatar(app);
 
-  const practiceLimit = 20*1024*1024;
-  const field = (v:unknown) => typeof v === 'string' ? v.trim() : '';
-  const validCode = (code:string) => /^[A-Za-z0-9]{2,24}$/.test(code);
-  function practiceUpload(name:string):express.RequestHandler {
-    const single = multer({storage:multer.memoryStorage(),limits:{files:1,fileSize:practiceLimit,fields:10,fieldSize:100000}}).single(name);
-    return (req,res,next) => {
-      res.set('Cache-Control','no-store');
-      single(req,res,async err=>{
-        if(err || !req.body) return res.status(400).json({error:'Use one supported file up to 20 MB.'});
+  const practiceLimit = 20 * 1024 * 1024;
+  const field = (v: unknown) => typeof v === 'string' ? v.trim() : '';
+  const validCode = (code: string) => /^[A-Za-z0-9]{2,24}$/.test(code);
+  function practiceUpload(name: string): express.RequestHandler {
+    const single = multer({ storage: multer.memoryStorage(), limits: { files: 1, fileSize: practiceLimit, fields: 10, fieldSize: 100000 } }).single(name);
+    return (req, res, next) => {
+      res.set('Cache-Control', 'no-store');
+      single(req, res, async err => {
+        if (err || !req.body) return res.status(400).json({ error: 'Use one supported file up to 20 MB.' });
         try {
           const json = req.body[name];
           if (json && req.file) throw new Error('Only one file allowed.');
-          const [file]=await readStudentFiles(json ? [json] : [],req.file?[req.file]:[],undefined,practiceLimit);
-          if (file && !(name==='answerSheet' ? /\.(png|jpe?g|webp|pdf)$/i : /\.(c|cpp|java|js|ts|py|sql|html|txt|md|png|jpe?g|webp|pdf)$/i).test(file.name))
+          const [file] = await readStudentFiles(json ? [json] : [], req.file ? [req.file] : [], undefined, practiceLimit);
+          if (file && !(name === 'answerSheet' ? /\.(png|jpe?g|webp|pdf)$/i : /\.(c|cpp|java|js|ts|py|sql|html|txt|md|png|jpe?g|webp|pdf)$/i).test(file.name))
             throw new Error('Unsupported file for this workspace.');
-          res.locals.file=file;
+          res.locals.file = file;
           next();
-        } catch { return res.status(400).json({error:'Invalid file type, size, encoding or signature.'}); }
+        } catch { return res.status(400).json({ error: 'Invalid file type, size, encoding or signature.' }); }
       });
     };
   }
-  app.get('/api/exam-intelligence/subject/:code/evaluator-questions',async(req,res)=>{
-    if(!validCode(req.params.code)) return res.sendStatus(400);
+  app.get('/api/exam-intelligence/subject/:code/evaluator-questions', async (req, res) => {
+    if (!validCode(req.params.code)) return res.sendStatus(400);
     try {
-      const entries=await evaluatorSchemes(req.params.code.toUpperCase());
-      res.json(entries.map(({id,questionText,questionNumber,examSession,totalMarks})=>({id,questionText,questionNumber,examSession,totalMarks})));
-    } catch {res.status(503).json({error:'Scheme index unavailable.'});}
+      const entries = await evaluatorSchemes(req.params.code.toUpperCase());
+      res.json(entries.map(({ id, questionText, questionNumber, examSession, totalMarks }) => ({ id, questionText, questionNumber, examSession, totalMarks })));
+    } catch { res.status(503).json({ error: 'Scheme index unavailable.' }); }
   });
-  app.post('/api/exam-intelligence/subject/:code/evaluate-answer',practiceUpload('answerSheet'),async(req,res)=>{
-    const code=String(req.params.code).toUpperCase();
-    const questionQuery=field(req.body.questionQuery), typedAnswer=field(req.body.typedAnswer);
-    const requestedMarks=req.body.requestedMarks ? Number(req.body.requestedMarks) : undefined;
-    if(!validCode(code)||!questionQuery||questionQuery.length>2000||(!typedAnswer&&!res.locals.file)||
-      (requestedMarks!==undefined && (!Number.isInteger(requestedMarks)||requestedMarks<1||requestedMarks>100)))
-      return res.status(400).json({error:'Provide a subject, question, answer and valid marks (1–100).'});
-    const user=res.locals.user || state.users.find(u=>u.id===req.body.userId);
-    const docs=user ? state.documents.filter(d=>canAccessDocument(user,d)) : [];
+  app.post('/api/exam-intelligence/subject/:code/evaluate-answer', practiceUpload('answerSheet'), async (req, res) => {
+    const code = String(req.params.code).toUpperCase();
+    const questionQuery = field(req.body.questionQuery), typedAnswer = field(req.body.typedAnswer);
+    const requestedMarks = req.body.requestedMarks ? Number(req.body.requestedMarks) : undefined;
+    if (!validCode(code) || !questionQuery || questionQuery.length > 2000 || (!typedAnswer && !res.locals.file) ||
+      (requestedMarks !== undefined && (!Number.isInteger(requestedMarks) || requestedMarks < 1 || requestedMarks > 100)))
+      return res.status(400).json({ error: 'Provide a subject, question, answer and valid marks (1–100).' });
+    const user = res.locals.user || state.users.find(u => u.id === req.body.userId);
+    const docs = user ? state.documents.filter(d => canAccessDocument(user, d)) : [];
     try {
-      const result=await evaluateAnswer(code,{questionQuery,typedAnswer:typedAnswer.slice(0,24000),requestedMarks,
-        customRubric:field(req.body.customRubric).slice(0,8000),schemeId:field(req.body.schemeId)},docs,res.locals.file);
+      const result = await evaluateAnswer(code, {
+        questionQuery, typedAnswer: typedAnswer.slice(0, 24000), requestedMarks,
+        customRubric: field(req.body.customRubric).slice(0, 8000), schemeId: field(req.body.schemeId)
+      }, docs, res.locals.file);
       res.status('error' in result ? 422 : 200).json(result);
-    } catch {res.status(503).json({error:'Evaluation unavailable. No marks assigned.'});}
+    } catch { res.status(503).json({ error: 'Evaluation unavailable. No marks assigned.' }); }
   });
-  app.post('/api/lab-viva/generate',practiceUpload('file'),async(req,res)=>{
-    const code=field(req.body.code || req.body.program).slice(0,24000);
-    const count=Number(req.body.count ?? 5), focus=field(req.body.focus)||'all';
-    if ((!code&&!res.locals.file)||!Number.isInteger(count)||count<1||count>8||!focuses.includes(focus))
-      return res.status(400).json({error:'Supply a program or file, focus and 1–8 questions.'});
-    const result=await generateViva({code,count,focus,title:field(req.body.title).slice(0,200),language:field(req.body.language).slice(0,60)},res.locals.file);
-    if(!result) return res.status(422).json({error:'No readable lab material. Paste the code or retry with a clearer file.'});
+  app.post('/api/lab-viva/generate', practiceUpload('file'), async (req, res) => {
+    const code = field(req.body.code || req.body.program).slice(0, 24000);
+    const count = Number(req.body.count ?? 5), focus = field(req.body.focus) || 'all';
+    if ((!code && !res.locals.file) || !Number.isInteger(count) || count < 1 || count > 8 || !focuses.includes(focus))
+      return res.status(400).json({ error: 'Supply a program or file, focus and 1–8 questions.' });
+    const result = await generateViva({ code, count, focus, title: field(req.body.title).slice(0, 200), language: field(req.body.language).slice(0, 60) }, res.locals.file);
+    if (!result) return res.status(422).json({ error: 'No readable lab material. Paste the code or retry with a clearer file.' });
     res.json(result);
   });
-  app.post('/api/lab-viva/evaluate',async(req,res)=>{
-    const {programContext,question,expectedKeyPoints,studentAnswer}=req.body || {};
-    if(!field(programContext)||!field(question)||!field(studentAnswer)||!Array.isArray(expectedKeyPoints)||
-      expectedKeyPoints.length>40||expectedKeyPoints.some(k=>!field(k)||k.length>2000))
-      return res.status(400).json({error:'Provide context, a question, key points and your response.'});
-    const result=await gradeViva({programContext:programContext.slice(0,50000),question:question.slice(0,4000),
-      expectedKeyPoints,studentAnswer:studentAnswer.slice(0,8000)});
-    if(!result) return res.status(503).json({error:'No reliable follow-up grade is available. Please retry.'});
+  app.post('/api/lab-viva/evaluate', async (req, res) => {
+    const { programContext, question, expectedKeyPoints, studentAnswer } = req.body || {};
+    if (!field(programContext) || !field(question) || !field(studentAnswer) || !Array.isArray(expectedKeyPoints) ||
+      expectedKeyPoints.length > 40 || expectedKeyPoints.some(k => !field(k) || k.length > 2000))
+      return res.status(400).json({ error: 'Provide context, a question, key points and your response.' });
+    const result = await gradeViva({
+      programContext: programContext.slice(0, 50000), question: question.slice(0, 4000),
+      expectedKeyPoints, studentAnswer: studentAnswer.slice(0, 8000)
+    });
+    if (!result) return res.status(503).json({ error: 'No reliable follow-up grade is available. Please retry.' });
     res.json(result);
   });
 
@@ -874,15 +879,15 @@ export async function startServer() {
       const hasLocalPdf = fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`));
       doc.hasPdfFile = hasLocalPdf || Boolean((s3Ready || isNeonConfigured()) && doc.hasPdfFile);
     }
-    if(phoneDemo && req.acceptsEncodings('gzip')){
-      return res.type('json').vary('Accept-Encoding').set('Content-Encoding','gzip')
-        .send(gzipSync(JSON.stringify({state,currentUserId:'stu-priya',integrations:{}})));
+    if (phoneDemo && req.acceptsEncodings('gzip')) {
+      return res.type('json').vary('Accept-Encoding').set('Content-Encoding', 'gzip')
+        .send(gzipSync(JSON.stringify({ state, currentUserId: 'stu-priya', integrations: {} })));
     }
     const neonSync = getNeonSyncStatus();
     const storageStatus = getObjectStorageStatus();
     res.json({
-      state: accounts ? visibleState(state,res.locals.user) : state,
-      currentUserId:phoneDemo ? 'stu-priya' : res.locals.user?.id,
+      state: accounts ? visibleState(state, res.locals.user) : state,
+      currentUserId: phoneDemo ? 'stu-priya' : res.locals.user?.id,
       integrations: {
         geminiConfigured: Boolean(getGeminiClient()),
         groqConfigured: Boolean(groqCfg.apiKey),
@@ -942,8 +947,8 @@ export async function startServer() {
 
   // --- Auth (Public signup strictly student or pending teacher; never admin) ---
   app.post('/api/auth/register', async (req, res) => {
-    if(accounts && (!res.locals.startSession || req.body?.invitation!==process.env.CAMPUS_ACCESS_PASSWORD))
-      return res.status(403).json({error:'Enter the campus invitation code.'});
+    if (accounts && (!res.locals.startSession || req.body?.invitation !== process.env.CAMPUS_ACCESS_PASSWORD))
+      return res.status(403).json({ error: 'Enter the campus invitation code.' });
     const { fullName = '', email = '', password = '', requestedRole = 'student', departmentId = 'dept-cse' } = req.body || {};
     const validation = validateRegistrationInput({ fullName, email, password });
     if (!validation.valid) {
@@ -955,7 +960,7 @@ export async function startServer() {
     }
     const resolved = resolvePublicSignupRole(requestedRole);
     const newUser: UserProfile = {
-      id: 'usr-'+randomUUID(),
+      id: 'usr-' + randomUUID(),
       email: email.trim().toLowerCase(),
       fullName: fullName.trim(),
       role: resolved.assignedRole,
@@ -969,12 +974,12 @@ export async function startServer() {
       classIds: ['cls-cse-5a'],
       createdAt: new Date().toISOString(),
     };
-    if(accounts){
-      if(typeof password!=='string'||password.length<10||password.length>512)return res.status(400).json({error:'Use a password of 10–512 characters.'});
-      try{await accounts.enroll(newUser.id,password);}catch{return res.status(500).json({error:'Unable to save credentials.'});}
-      if(state.users.some(u=>u.email.toLowerCase()===newUser.email))return res.status(409).json({error:'Account already exists.'});
-      if(newUser.status==='active'){
-        res.locals.session.userId=newUser.id;
+    if (accounts) {
+      if (typeof password !== 'string' || password.length < 10 || password.length > 512) return res.status(400).json({ error: 'Use a password of 10–512 characters.' });
+      try { await accounts.enroll(newUser.id, password); } catch { return res.status(500).json({ error: 'Unable to save credentials.' }); }
+      if (state.users.some(u => u.email.toLowerCase() === newUser.email)) return res.status(409).json({ error: 'Account already exists.' });
+      if (newUser.status === 'active') {
+        res.locals.session.userId = newUser.id;
         res.locals.startSession();
       }
     }
@@ -989,7 +994,7 @@ export async function startServer() {
   });
 
   app.post('/api/auth/login', (req, res) => {
-    if(accounts)return res.sendStatus(403);
+    if (accounts) return res.sendStatus(403);
     const { email = '' } = req.body || {};
     const user = state.users.find((u) => u.email.toLowerCase() === String(email).trim().toLowerCase());
     if (!user) {
@@ -1013,24 +1018,26 @@ export async function startServer() {
   });
 
   // --- Flagship Page-Aware RAG & VTU Examination Answer Endpoint ---
-  const chatUpload = multer({ storage: multer.memoryStorage(), limits: {
-    files:3, fileSize:maxFileBytes, fields:12, fieldSize:100000,
-  }}).array('attachedFiles',3);
-  app.post(['/api/ai/ask','/api/ai/paper-questions'], (req,res,next) => {
+  const chatUpload = multer({
+    storage: multer.memoryStorage(), limits: {
+      files: 3, fileSize: maxFileBytes, fields: 12, fieldSize: 100000,
+    }
+  }).array('attachedFiles', 3);
+  app.post(['/api/ai/ask', '/api/ai/paper-questions'], (req, res, next) => {
     if (!req.is('multipart/form-data')) return next();
-    chatUpload(req,res,err => {
-      if (err) return res.status(400).json({error:'Attach up to 3 supported files of 15 MB each.'});
+    chatUpload(req, res, err => {
+      if (err) return res.status(400).json({ error: 'Attach up to 3 supported files of 15 MB each.' });
       try {
-        for (const field of ['history','marks','currentPdfPage','liveLesson','snipBbox']) {
+        for (const field of ['history', 'marks', 'currentPdfPage', 'liveLesson', 'snipBbox']) {
           if (req.body[field] !== undefined) req.body[field] = JSON.parse(req.body[field]);
         }
         next();
-      } catch { res.status(400).json({error:'Invalid message fields.'}); }
+      } catch { res.status(400).json({ error: 'Invalid message fields.' }); }
     });
   }, async (req, res) => {
     try {
       if (!req.body || !SAFE_ID_RE.test(req.body.documentId || '') || typeof (req.body.query ?? '') !== 'string')
-        return res.status(400).json({error:'Invalid document or question.'});
+        return res.status(400).json({ error: 'Invalid document or question.' });
       const {
         documentId,
         query: prompt = '',
@@ -1046,7 +1053,7 @@ export async function startServer() {
       };
 
       const doc = state.documents.find(d => d.id === documentId);
-      if(accounts && doc && !canAccessDocument(res.locals.user,doc))return res.sendStatus(403);
+      if (accounts && doc && !canAccessDocument(res.locals.user, doc)) return res.sendStatus(403);
       if (!doc) {
         return res.status(404).json({ error: 'Selected textbook not found.' });
       }
@@ -1056,52 +1063,56 @@ export async function startServer() {
       try {
         attachedFiles = await readStudentFiles(req.body.attachedFiles, Array.isArray(req.files) ? req.files : [], req.body.userScreenshotBase64,
           maxFileBytes, preview || selection !== undefined);
-      } catch (e) { return res.status(400).json({error:e instanceof Error ? e.message : 'Invalid attachment.'}); }
+      } catch (e) { return res.status(400).json({ error: e instanceof Error ? e.message : 'Invalid attachment.' }); }
       if (preview || selection !== undefined) {
         const file = attachedFiles[0];
-        if (attachedFiles.length !== 1 || !file.paper) return res.status(400).json({error:'Choose one PDF to find questions.'});
+        if (attachedFiles.length !== 1 || !file.paper) return res.status(400).json({ error: 'Choose one PDF to find questions.' });
         if (preview) return res.json(file.paper);
         const start = file.paper.questions.findIndex(q => q.id === selection);
-        if (start < 0) return res.status(400).json({error:'Question not found. Attach the paper again and check the page.'});
+        if (start < 0) return res.status(400).json({ error: 'Question not found. Attach the paper again and check the page.' });
         const batch = req.body.paperBatch === 'yes';
         // Preserve equations and figures without giving the provider every paper.
         const original = await PDFDocument.load(Buffer.from(file.dataBase64!, 'base64'));
-        if (batch) res.type('application/x-ndjson').set('Cache-Control','no-store');
+        if (batch) res.type('application/x-ndjson').set('Cache-Control', 'no-store');
         let lastPage = 0, dataBase64 = '';
         try {
-          for (const selected of file.paper.questions.slice(start,start + (batch ? 5 : 1))) {
+          for (const selected of file.paper.questions.slice(start, start + (batch ? 5 : 1))) {
             if (res.destroyed) return;
             if (lastPage !== selected.page) {
               const single = await PDFDocument.create();
-              const [page] = await single.copyPages(original,[selected.page-1]);
+              const [page] = await single.copyPages(original, [selected.page - 1]);
               single.addPage(page);
               dataBase64 = await single.saveAsBase64();
               lastPage = selected.page;
             }
             const source = 'Attachment p.' + selected.page + ' · ' + selected.label;
             const result = await generateUnifiedAnswer({
-              mode, chunks:[], docTitle:'', paperSelection:true,
-              marks:marks === 2 || marks === 5 || marks === 10 ? marks : undefined,
-              query:'Solve only the selected question in the attachment. Answer every part of it. Show the reasoning and check any calculations.',
-              attachedFiles:[{name:file.name, mimeType:file.mimeType, dataBase64,
-                extractedText:source + '\n' + selected.text}],
+              mode, chunks: [], docTitle: '', paperSelection: true,
+              marks: marks === 2 || marks === 5 || marks === 10 ? marks : undefined,
+              query: 'Solve only the selected question in the attachment. Answer every part of it. Show the reasoning and check any calculations.',
+              attachedFiles: [{
+                name: file.name, mimeType: file.mimeType, dataBase64,
+                extractedText: source + '\n' + selected.text
+              }],
             });
-            const reply = {...result, questionId:selected.id, text:source + (result.aiSource === 'local_engine' ? '' : ' · AI study answer') +
-              '\n\n' + cleanCitations(result.text,[]), marks:result.examMarks, citations:[], figures:[], followUps:[]};
+            const reply = {
+              ...result, questionId: selected.id, text: source + (result.aiSource === 'local_engine' ? '' : ' · AI study answer') +
+                '\n\n' + cleanCitations(result.text, []), marks: result.examMarks, citations: [], figures: [], followUps: []
+            };
             if (!batch) return res.json(reply);
             if (res.destroyed) return;
-            res.write(JSON.stringify(reply)+'\n');
+            res.write(JSON.stringify(reply) + '\n');
             if (result.aiSource === 'local_engine') break;
           }
           return res.end();
         } catch (error) {
           if (!batch) throw error;
-          if (!res.destroyed) res.end(JSON.stringify({error:'Could not complete this question. Try resuming.'})+'\n');
+          if (!res.destroyed) res.end(JSON.stringify({ error: 'Could not complete this question. Try resuming.' }) + '\n');
           return;
         }
       }
       const query = prompt?.trim() || (attachedFiles.length ? 'Explain and analyze the attached file(s) clearly.' : '');
-      if (!query) return res.status(400).json({error:'Ask a question or attach a file.'});
+      if (!query) return res.status(400).json({ error: 'Ask a question or attach a file.' });
       if (!attachedFiles.length && mode !== 'tutor' && isConversationalQuery(query)) {
         const currentPageObj =
           (currentPdfPage ? doc.pages.find((p) => p.pdfPage === currentPdfPage) : null) ||
@@ -1132,16 +1143,20 @@ export async function startServer() {
       const { history } = context;
       const box = req.body.snipBbox;
       if (box !== undefined) {
-        if (!Array.isArray(box) || box.length!==4 || !box.every(n=>Number.isFinite(n) && n>=0 && n<=1000)
-            || box[0]>=box[2] || box[1]>=box[3] || !currentPdfPage || !Number.isInteger(currentPdfPage)
-            || currentPdfPage<1 || currentPdfPage>doc.totalPdfPages || attachedFiles.length!==1 || attachedFiles[0].mimeType!=='image/png')
-          return res.status(400).json({error:'A snip requires one PNG, its PDF page and valid selection bounds.'});
-        const page = doc.pages.find(p=>p.pdfPage===currentPdfPage);
-        const chunks = page ? chunkDocumentPages(doc.id,[page]).filter(c=>!c.text.includes('No embedded text layer')) : [];
-        const result = await generateUnifiedAnswer({mode,history,attachedFiles,marks:validMarks,docTitle:doc.title,
-          query, snipBbox:box, currentPdfPage, chunks, evidenceXml:formatEvidenceBlock(chunks).slice(0,12000)});
-        return res.json({...result,text:cleanCitations(result.text,chunks.length?[currentPdfPage]:[]),
-          marks:result.examMarks, citations:[], figures:[], followUps:[], snipBbox:box,currentPdfPage});
+        if (!Array.isArray(box) || box.length !== 4 || !box.every(n => Number.isFinite(n) && n >= 0 && n <= 1000)
+          || box[0] >= box[2] || box[1] >= box[3] || !currentPdfPage || !Number.isInteger(currentPdfPage)
+          || currentPdfPage < 1 || currentPdfPage > doc.totalPdfPages || attachedFiles.length !== 1 || attachedFiles[0].mimeType !== 'image/png')
+          return res.status(400).json({ error: 'A snip requires one PNG, its PDF page and valid selection bounds.' });
+        const page = doc.pages.find(p => p.pdfPage === currentPdfPage);
+        const chunks = page ? chunkDocumentPages(doc.id, [page]).filter(c => !c.text.includes('No embedded text layer')) : [];
+        const result = await generateUnifiedAnswer({
+          mode, history, attachedFiles, marks: validMarks, docTitle: doc.title,
+          query, snipBbox: box, currentPdfPage, chunks, evidenceXml: formatEvidenceBlock(chunks).slice(0, 12000)
+        });
+        return res.json({
+          ...result, text: cleanCitations(result.text, chunks.length ? [currentPdfPage] : []),
+          marks: result.examMarks, citations: [], figures: [], followUps: [], snipBbox: box, currentPdfPage
+        });
       }
       const parsedBase = parseRagQuery(context.searchQuery, {
         currentPdfPage,
@@ -1176,7 +1191,7 @@ export async function startServer() {
               : 'PDF page ' + currentPdfPage
             : context.searchQuery;
       const compareWithBook = /\b(textbook|this book|current page|this page|my book)\b/i.test(query);
-      function cleanCitations(text:string, pages: number[]) {
+      function cleanCitations(text: string, pages: number[]) {
         return text
           .replace(/\[PDF\s+p(?:age)?\.?\s*X[^\]\n]*\]/gi, '')
           .replace(/\[PDF\s+p(?:age)?\.?\s*(\d+)[^\]\n]*\]/gi, (_, number) =>
@@ -1184,11 +1199,11 @@ export async function startServer() {
       }
       if (attachedFiles.length ? !compareWithBook : mode === 'tutor' && !shouldUseTextbookForTutor(query, context, Boolean(currentPdfPage))) {
         const result = await generateUnifiedAnswer({
-          mode, query, history, attachedFiles, marks:validMarks, liveLesson: req.body.liveLesson === true,
+          mode, query, history, attachedFiles, marks: validMarks, liveLesson: req.body.liveLesson === true,
           docTitle: doc.title, chunks: [], preferredProvider: req.body.preferredProvider,
           enableWebSearch: req.body.enableWebSearch,
         });
-        return res.json({ ...result, text:cleanCitations(result.text,[]), marks: result.examMarks, citations: [], followUps: [], isConversational: mode === 'tutor', targetPdfPage: null });
+        return res.json({ ...result, text: cleanCitations(result.text, []), marks: result.examMarks, citations: [], followUps: [], isConversational: mode === 'tutor', targetPdfPage: null });
       }
       const retrievalOptions = {
         maxChunks: mode === 'tutor' ? 12 : 8,
@@ -1323,10 +1338,10 @@ export async function startServer() {
       const { requestedRange, requestedPdfPage, requestedPrintedPage, pageNotFound } = retrieval.resolution;
       const requested = requestedPdfPage ?? (requestedPrintedPage != null
         ? retrieval.chunks[0]?.pdfPage : undefined);
-      const bounds = requestedRange || (requested != null ? [requested,requested] : undefined);
+      const bounds = requestedRange || (requested != null ? [requested, requested] : undefined);
       let unavailable = pageNotFound ? retrieval.resolution.resolutionSummary : '';
       if (bounds && !unavailable) {
-        const indexed = new Map(doc.pages.map(p => [p.pdfPage,p]));
+        const indexed = new Map(doc.pages.map(p => [p.pdfPage, p]));
         for (let n = bounds[0]; n <= bounds[1]; n++) {
           const p = indexed.get(n);
           if (!p || p.pageType === 'blank' || p.passages.every(x =>
@@ -1338,11 +1353,13 @@ export async function startServer() {
       }
       if (unavailable) {
         if (attachedFiles.length) {
-          const result = await generateUnifiedAnswer({mode, query, history, attachedFiles, marks:validMarks,
-            docTitle:doc.title, chunks:[], liveLesson:req.body.liveLesson === true});
-          return res.json({...result, text:cleanCitations(result.text,[]), aiNotice:unavailable, citations:[], followUps:[]});
+          const result = await generateUnifiedAnswer({
+            mode, query, history, attachedFiles, marks: validMarks,
+            docTitle: doc.title, chunks: [], liveLesson: req.body.liveLesson === true
+          });
+          return res.json({ ...result, text: cleanCitations(result.text, []), aiNotice: unavailable, citations: [], followUps: [] });
         }
-        return res.json({text:unavailable, citations:[], figures:[], followUps:[]});
+        return res.json({ text: unavailable, citations: [], figures: [], followUps: [] });
       }
 
       // Purge any legacy unverified/non-diagram figures before retrieval
@@ -1458,17 +1475,17 @@ export async function startServer() {
       verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
 
       const exactPage = retrieval.resolution.requestedPdfPage;
-      if(exactPage){
-        retrieval.chunks=retrieval.chunks.filter(chunk=>chunk.pdfPage===exactPage);
-        verifiedCitations=verifiedCitations.filter(c=>c.pdfPage===exactPage);
-        verifiedFigures=verifiedFigures.filter(fig=>fig.pdfPage===exactPage);
+      if (exactPage) {
+        retrieval.chunks = retrieval.chunks.filter(chunk => chunk.pdfPage === exactPage);
+        verifiedCitations = verifiedCitations.filter(c => c.pdfPage === exactPage);
+        verifiedFigures = verifiedFigures.filter(fig => fig.pdfPage === exactPage);
       }
       const evidenceXml =
         retrieval.chunks.length > 0 ? formatEvidenceBlock(retrieval.chunks) : '';
       const preGenerationResolution =
         retrieval.chunks.length > 0
-            ? retrieval.resolution.resolutionSummary
-            : `Searched full PDF ("${doc.title}"); no exact textbook match found`;
+          ? retrieval.resolution.resolutionSummary
+          : `Searched full PDF ("${doc.title}"); no exact textbook match found`;
 
       const aiResult = await generateUnifiedAnswer({
         liveLesson: req.body.liveLesson === true,
@@ -1527,10 +1544,10 @@ export async function startServer() {
         }
       }
 
-      if(wantsVisualDiagram && !displayedFiguresMap.size){
-        for(const fig of verifiedFigures)displayedFiguresMap.set(fig.id,fig);
+      if (wantsVisualDiagram && !displayedFiguresMap.size) {
+        for (const fig of verifiedFigures) displayedFiguresMap.set(fig.id, fig);
       }
-      const displayedFigures = Array.from(displayedFiguresMap.values()).filter(fig=>!exactPage || fig.pdfPage===exactPage);
+      const displayedFigures = Array.from(displayedFiguresMap.values()).filter(fig => !exactPage || fig.pdfPage === exactPage);
       const finalDiagnostics = {
         ...diagnostics,
         figuresDisplayed: displayedFigures.length,
@@ -1550,24 +1567,24 @@ export async function startServer() {
         null;
       const followUps = mode === 'tutor' && !aiResult.isVtuExamAnswer && !aiResult.isVtuExam
         ? [
-            ...(context.isNavigationCommand && firstChunk
-              ? ['Explain the main things from this topic']
-              : displayedFigures[0]
-                ? [`Walk me through ${displayedFigures[0].caption || `the diagram on PDF p.${displayedFigures[0].pdfPage}`}`]
-                : ['Explain that more simply']),
-            'Give me a worked example and continue',
-            ...(nextPdfPage ? [`Go to next page (PDF p.${nextPdfPage})`] : ['Quiz me on this topic']),
-          ]
+          ...(context.isNavigationCommand && firstChunk
+            ? ['Explain the main things from this topic']
+            : displayedFigures[0]
+              ? [`Walk me through ${displayedFigures[0].caption || `the diagram on PDF p.${displayedFigures[0].pdfPage}`}`]
+              : ['Explain that more simply']),
+          'Give me a worked example and continue',
+          ...(nextPdfPage ? [`Go to next page (PDF p.${nextPdfPage})`] : ['Quiz me on this topic']),
+        ]
         : aiResult.isVtuExamAnswer
-        ? [
+          ? [
             `Write a 2-mark concise revision version of this topic`,
             `Write a 5-mark exam answer comparing related protocols or methods`,
             firstChunk
               ? `Explain PDF page ${firstChunk.pdfPage} (${firstChunk.heading})`
               : `Give 10-mark important VTU questions from ${doc.title}`,
           ]
-        : aiResult.isVtuExam
-          ? [
+          : aiResult.isVtuExam
+            ? [
               firstChunk
                 ? `Explain PDF page ${firstChunk.pdfPage} in detail`
                 : `Explain key architecture with neat diagram (10 marks)`,
@@ -1575,7 +1592,7 @@ export async function startServer() {
                 ? `Give worked examples for ${firstChunk.heading}`
                 : `Write a 5-mark comparison table for this chapter`,
             ]
-          : [
+            : [
               firstChunk
                 ? `Predict VTU exam questions (2, 5 & 10 marks) from PDF page ${firstChunk.pdfPage}`
                 : `Predict VTU exam questions (2, 5 & 10 marks)`,
@@ -1586,19 +1603,19 @@ export async function startServer() {
 
       // Reviewed transcription of Figure 24.10 for this exact Forouzan edition.
       // Only answer this specific figure question from the reviewed transcription.
-      const reviewedHandshake = exactPage===790 &&
-        doc.contentHash?.toLowerCase()==='be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750' &&
+      const reviewedHandshake = exactPage === 790 &&
+        doc.contentHash?.toLowerCase() === 'be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750' &&
         /three[- ]way handshake|3[- ]way handshake/i.test(query) &&
         /diagram|figure/i.test(query) && !attachedFiles.length &&
         !/compare|contrast|congestion|termination|four[- ]way/i.test(query);
-      if(reviewedHandshake){
-        displayedFigures.splice(0,displayedFigures.length,{
-          id:'forouzan-24-10',documentId:doc.id,pdfPage:790,printedPage:751,printedLabel:'751',figureNumber:'24.10',
-          caption:'Connection establishment using three-way handshaking',description:'Original Figure 24.10',figureType:'sequence diagram',keywords:['TCP'],
-          imageUrl:'/api/documents/'+doc.id+'/figures/forouzan-24-10.png',width:706,height:452,bbox:[514,225,881,922],source:'layout_crop',createdAt:doc.createdAt
+      if (reviewedHandshake) {
+        displayedFigures.splice(0, displayedFigures.length, {
+          id: 'forouzan-24-10', documentId: doc.id, pdfPage: 790, printedPage: 751, printedLabel: '751', figureNumber: '24.10',
+          caption: 'Connection establishment using three-way handshaking', description: 'Original Figure 24.10', figureType: 'sequence diagram', keywords: ['TCP'],
+          imageUrl: '/api/documents/' + doc.id + '/figures/forouzan-24-10.png', width: 706, height: 452, bbox: [514, 225, 881, 922], source: 'layout_crop', createdAt: doc.createdAt
         });
-        finalDiagnostics.figuresDisplayed=displayedFigures.length;
-        aiResult.text=[
+        finalDiagnostics.figuresDisplayed = displayedFigures.length;
+        aiResult.text = [
           'TCP establishes a connection by synchronizing the two endpoints’ initial sequence numbers. Figure 24.10 shows the following exchange [PDF p.790].',
           '1. **Client → server, SYN.** The client chooses sequence number 8000 and asks to open the connection.',
           '2. **Server → client, SYN + ACK.** The server chooses sequence number 15000. Its acknowledgment of 8001 confirms receipt of the client’s SYN.',
@@ -1612,7 +1629,7 @@ export async function startServer() {
           : undefined;
 
       return res.json({
-        text: aiResult.text.replace(/\[{1,2}\s*TEXTBOOK_FIGURE:[^\]\n]*\]{1,2}/gi,'').trim(),
+        text: aiResult.text.replace(/\[{1,2}\s*TEXTBOOK_FIGURE:[^\]\n]*\]{1,2}/gi, '').trim(),
         citations: verifiedCitations,
         figures: displayedFigures,
         figureDiagnostics: finalDiagnostics,
@@ -1630,7 +1647,7 @@ export async function startServer() {
       });
     } catch (error: unknown) {
       console.error('Reader answer failed', error instanceof Error ? error.name : 'Unknown error');
-      return res.status(502).json({error:'Could not generate an answer. Try again or shorten your request.'});
+      return res.status(502).json({ error: 'Could not generate an answer. Try again or shorten your request.' });
     }
   });
 
@@ -1697,35 +1714,37 @@ export async function startServer() {
     return res.json(report);
   });
 
-  app.get('/api/pdf-viewer-assets/:kind/:name',(req,res)=>{
-    const {kind,name}=req.params;
-    if(!['cmaps','standard_fonts','wasm','iccs'].includes(kind) || !/^[\w-]+\.(bcmap|ttf|pfb|wasm|icc|js)$/.test(name))return res.sendStatus(404);
-    return res.sendFile(path.join(path.dirname(fileURLToPath(import.meta.resolve('pdfjs-dist/package.json'))),kind,name),{maxAge:'1d'});
+  app.get('/api/pdf-viewer-assets/:kind/:name', (req, res) => {
+    const { kind, name } = req.params;
+    if (!['cmaps', 'standard_fonts', 'wasm', 'iccs'].includes(kind) || !/^[\w-]+\.(bcmap|ttf|pfb|wasm|icc|js)$/.test(name)) return res.sendStatus(404);
+    return res.sendFile(path.join(path.dirname(fileURLToPath(import.meta.resolve('pdfjs-dist/package.json'))), kind, name), { maxAge: '1d' });
   });
   app.get('/api/documents/:docId/pdf', async (req, res) => {
     const id = req.params.docId;
-    if (!SAFE_ID_RE.test(id)) return res.status(400).json({error:'Invalid document ID.'});
-    const doc=state.documents.find(d=>d.id===id);
-    if(!doc)return res.sendStatus(404);
-    if(accounts && (!res.locals.user || !canAccessDocument(res.locals.user,doc)))return res.sendStatus(403);
-    res.set({'Content-Type':'application/pdf','Content-Disposition':'inline','Accept-Ranges':'bytes',
-      'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
-    const file=path.join(UPLOADS_DIR,id+'.pdf');
-    if(fs.lstatSync(file,{throwIfNoEntry:false})?.isFile())return res.sendFile(file,{acceptRanges:true,cacheControl:false});
-    try{await serveStoredOriginal(req,res,id)}catch(error){
-      console.error('Original PDF storage read failed',error instanceof Error?error.name:'Unknown');
-      if(res.headersSent)res.destroy();else res.sendStatus(503);
+    if (!SAFE_ID_RE.test(id)) return res.status(400).json({ error: 'Invalid document ID.' });
+    const doc = state.documents.find(d => d.id === id);
+    if (!doc) return res.sendStatus(404);
+    if (accounts && (!res.locals.user || !canAccessDocument(res.locals.user, doc))) return res.sendStatus(403);
+    res.set({
+      'Content-Type': 'application/pdf', 'Content-Disposition': 'inline', 'Accept-Ranges': 'bytes',
+      'Cache-Control': 'private, no-store', 'X-Content-Type-Options': 'nosniff'
+    });
+    const file = path.join(UPLOADS_DIR, id + '.pdf');
+    if (fs.lstatSync(file, { throwIfNoEntry: false })?.isFile()) return res.sendFile(file, { acceptRanges: true, cacheControl: false });
+    try { await serveStoredOriginal(req, res, id) } catch (error) {
+      console.error('Original PDF storage read failed', error instanceof Error ? error.name : 'Unknown');
+      if (res.headersSent) res.destroy(); else res.sendStatus(503);
     }
   });
 
-  app.post(['/api/documents/:id/summary','/api/documents/:id/quiz'], async (req,res) => {
+  app.post(['/api/documents/:id/summary', '/api/documents/:id/quiz'], async (req, res) => {
     if (!SAFE_ID_RE.test(req.params.id)) return res.sendStatus(400);
     const doc = state.documents.find(d => d.id === req.params.id);
-    if (!doc) return res.status(404).json({error:'Document not found.'});
+    if (!doc) return res.status(404).json({ error: 'Document not found.' });
     const quiz = req.path.endsWith('/quiz');
-    const {mode, topic, pageRange, pdfPage, count} = req.body || {};
-    const invalid = (notice:string) => res.status(400).json({notice, questions:[], summaryBullets:[], citedPages:[]});
-    if (!quiz && !['page','topic','full'].includes(mode)) return invalid('Choose full, topic or page.');
+    const { mode, topic, pageRange, pdfPage, count } = req.body || {};
+    const invalid = (notice: string) => res.status(400).json({ notice, questions: [], summaryBullets: [], citedPages: [] });
+    if (!quiz && !['page', 'topic', 'full'].includes(mode)) return invalid('Choose full, topic or page.');
     if (!quiz && mode === 'topic' && (typeof topic !== 'string' || !topic.trim() || topic.length > 240))
       return invalid('Enter a topic up to 240 characters.');
     if (count != null && (!Number.isInteger(count) || count < 1 || count > 10)) return invalid('Choose 1–10 questions.');
@@ -1740,14 +1759,14 @@ export async function startServer() {
         return invalid('Enter an ascending PDF page range within 1–' + doc.totalPdfPages + '.');
     }
     const input = {
-      documentId:doc.id, docTitle:doc.title, totalPdfPages:doc.totalPdfPages, pdfPageStart, pdfPageEnd,
-      geminiClient:getGeminiClient(), pages:doc.pages.map(p => ({
-        pdfPage:p.pdfPage, heading:p.section || p.chapter, pageType:p.pageType,
-        text:p.passages.flatMap(x => [x.text, x.tableRows?.flat().join(' '), x.diagramCaption]).filter(Boolean).join('\n'),
+      documentId: doc.id, docTitle: doc.title, totalPdfPages: doc.totalPdfPages, pdfPageStart, pdfPageEnd,
+      geminiClient: getGeminiClient(), pages: doc.pages.map(p => ({
+        pdfPage: p.pdfPage, heading: p.section || p.chapter, pageType: p.pageType,
+        text: p.passages.flatMap(x => [x.text, x.tableRows?.flat().join(' '), x.diagramCaption]).filter(Boolean).join('\n'),
       })),
     };
-    return res.json(quiz ? await generatePageTargetedQuiz({...input, questionCount:count})
-      : await generateScopedSummary({...input,mode, topic:mode === 'topic' ? topic : undefined}));
+    return res.json(quiz ? await generatePageTargetedQuiz({ ...input, questionCount: count })
+      : await generateScopedSummary({ ...input, mode, topic: mode === 'topic' ? topic : undefined }));
   });
 
   app.get('/api/documents/:docId/figures/:fileName', (req, res) => {
@@ -1756,9 +1775,9 @@ export async function startServer() {
     if (!SAFE_ID_RE.test(docId) || !SAFE_ID_RE.test(fileName) || !fileName.endsWith('.png')) {
       return res.status(400).json({ error: 'Invalid figure path.' });
     }
-    if(fileName==='forouzan-24-10.png' && state.documents.some(d=>d.id===docId && d.contentHash==='be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750')){
-      res.setHeader('Cache-Control','private, no-store');
-      return res.sendFile(fileURLToPath(new URL('./server-assets/forouzan-24-10.png',import.meta.url)));
+    if (fileName === 'forouzan-24-10.png' && state.documents.some(d => d.id === docId && d.contentHash === 'be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750')) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.sendFile(fileURLToPath(new URL('./server-assets/forouzan-24-10.png', import.meta.url)));
     }
     const figPath = path.join(getDocumentFiguresDir(docId), fileName);
     if (!fs.existsSync(figPath)) {
@@ -1802,7 +1821,7 @@ export async function startServer() {
     try {
       const { documentId } = req.body as { documentId: string };
       const doc = state.documents.find((d) => d.id === documentId);
-      if (!doc) return res.status(404).json({error:'Document not found.'});
+      if (!doc) return res.status(404).json({ error: 'Document not found.' });
       const chunks = doc.pages.flatMap((p) =>
         p.passages.map((ps) => ({
           pdfPage: p.pdfPage,
@@ -2005,7 +2024,7 @@ export async function startServer() {
     buffer: Buffer;
     sourceFilePath?: string;
     restoreDocumentId?: string;
-    onPage?: (page:number,total:number)=>void;
+    onPage?: (page: number, total: number) => void;
     fileName: string;
     mimeType: string;
     fileSize: number;
@@ -2046,30 +2065,30 @@ export async function startServer() {
     }
 
     // Cryptographic SHA-256 duplicate detection before extraction
-    let sha256:string;
-    if(params.sourceFilePath){
-      const hash=createHash('sha256');
-      for await(const piece of fs.createReadStream(params.sourceFilePath))hash.update(piece);
-      sha256=hash.digest('hex');
-    }else sha256=computeSha256Hex(params.buffer);
-    async function storeOriginal(id:string){
-      const localPath=path.join(UPLOADS_DIR,id+'.pdf');
-      await fs.promises.mkdir(UPLOADS_DIR,{recursive:true});
-      if(params.sourceFilePath)await fs.promises.copyFile(params.sourceFilePath,localPath);
-      else await fs.promises.writeFile(localPath,params.buffer);
-      await saveOriginalPdf(id,localPath);
+    let sha256: string;
+    if (params.sourceFilePath) {
+      const hash = createHash('sha256');
+      for await (const piece of fs.createReadStream(params.sourceFilePath)) hash.update(piece);
+      sha256 = hash.digest('hex');
+    } else sha256 = computeSha256Hex(params.buffer);
+    async function storeOriginal(id: string) {
+      const localPath = path.join(UPLOADS_DIR, id + '.pdf');
+      await fs.promises.mkdir(UPLOADS_DIR, { recursive: true });
+      if (params.sourceFilePath) await fs.promises.copyFile(params.sourceFilePath, localPath);
+      else await fs.promises.writeFile(localPath, params.buffer);
+      await saveOriginalPdf(id, localPath);
     }
-    const restore=params.restoreDocumentId && state.documents.find(d=>d.id===params.restoreDocumentId);
-    if(params.restoreDocumentId){
-      if(params.owner.role!=='admin' || !restore)return {status:400,payload:{error:'Invalid original PDF restoration target.'}};
-      if(restore.contentHash?.toLowerCase()!==sha256)return {status:409,payload:{error:'This file does not match the indexed original PDF.'}};
+    const restore = params.restoreDocumentId && state.documents.find(d => d.id === params.restoreDocumentId);
+    if (params.restoreDocumentId) {
+      if (params.owner.role !== 'admin' || !restore) return { status: 400, payload: { error: 'Invalid original PDF restoration target.' } };
+      if (restore.contentHash?.toLowerCase() !== sha256) return { status: 409, payload: { error: 'This file does not match the indexed original PDF.' } };
       await storeOriginal(restore.id);
-      restore.hasPdfFile=true;
+      restore.hasPdfFile = true;
       persistState();
       await flushNeonWrites();
-      return {status:201,payload:{document:restore,chunkCount:restore.chunkCount}};
+      return { status: 201, payload: { document: restore, chunkCount: restore.chunkCount } };
     }
-    const duplicate=state.documents.find(d=>d.ownerId===params.owner.id && d.contentHash===sha256);
+    const duplicate = state.documents.find(d => d.ownerId === params.owner.id && d.contentHash === sha256);
     if (duplicate) {
       return {
         status: 409,
@@ -2096,26 +2115,26 @@ export async function startServer() {
     logMem('extract_start');
 
     const largeUpload = params.sourceFilePath && params.fileSize >= 8 * 1024 * 1024;
-    const extracted = largeUpload ? await (async()=>{
-      const result:PdfExtractionResult={totalPages:0,processedPages:0,ocrPages:0,failedPages:[],pages:[],diagramCandidatePages:[],sha256};
-      const child=spawn(process.platform==='win32'?'python':'python3',[fileURLToPath(new URL('./src/lib/streamPdfPages.py',import.meta.url)),params.sourceFilePath!],{stdio:['ignore','pipe','inherit']});
-      const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',resolve)});
-      void closed.catch(()=>{});
-      try{
-        let chapter=resolvedTitle;
-        for await(const line of createInterface({input:child.stdout})){
-          const {page,total,text}=JSON.parse(line) as {page:number,total:number,text:string};
-          const structured=buildPassagesFromText(page,text);
-          chapter=structured.chapter || chapter;
-          result.totalPages=total;
-          result.pages.push({pdfPage:page,...detectPrintedPage(page,text,params.printedPageOffset),chapter,section:structured.section,passages:structured.passages});
-          if(text.trim())result.processedPages++;else result.failedPages.push(page);
-          if(/figure\s+\d+/i.test(text))result.diagramCandidatePages.push(page);
-          params.onPage?.(page,total);
+    const extracted = largeUpload ? await (async () => {
+      const result: PdfExtractionResult = { totalPages: 0, processedPages: 0, ocrPages: 0, failedPages: [], pages: [], diagramCandidatePages: [], sha256 };
+      const child = spawn(process.platform === 'win32' ? 'python' : 'python3', [fileURLToPath(new URL('./src/lib/streamPdfPages.py', import.meta.url)), params.sourceFilePath!], { stdio: ['ignore', 'pipe', 'inherit'] });
+      const closed = new Promise<number | null>((resolve, reject) => { child.once('error', reject); child.once('close', resolve) });
+      void closed.catch(() => { });
+      try {
+        let chapter = resolvedTitle;
+        for await (const line of createInterface({ input: child.stdout })) {
+          const { page, total, text } = JSON.parse(line) as { page: number, total: number, text: string };
+          const structured = buildPassagesFromText(page, text);
+          chapter = structured.chapter || chapter;
+          result.totalPages = total;
+          result.pages.push({ pdfPage: page, ...detectPrintedPage(page, text, params.printedPageOffset), chapter, section: structured.section, passages: structured.passages });
+          if (text.trim()) result.processedPages++; else result.failedPages.push(page);
+          if (/figure\s+\d+/i.test(text)) result.diagramCandidatePages.push(page);
+          params.onPage?.(page, total);
         }
-        if(await closed!==0 || !result.totalPages || result.pages.length!==result.totalPages)throw new Error('Incomplete PDF extraction');
+        if (await closed !== 0 || !result.totalPages || result.pages.length !== result.totalPages) throw new Error('Incomplete PDF extraction');
         return result;
-      }finally{child.kill()}
+      } finally { child.kill() }
     })() : await extractPdfPagesWithOcr(params.buffer, {
       fileName: params.fileName,
       mimeType: params.mimeType,
@@ -2262,11 +2281,11 @@ export async function startServer() {
       });
     }
 
-    const restoreDocumentId=typeof body.restoreDocumentId==='string'?body.restoreDocumentId:undefined;
-    if(restoreDocumentId && owner.role!=='admin')return res.sendStatus(403);
-    if(restoreDocumentId && !state.documents.some(doc=>doc.id===restoreDocumentId && doc.contentHash))
-      return res.status(409).json({error:'The indexed textbook needs a recorded hash before its original can be restored.'});
-    if(!state.subjects.some(subject=>subject.id===body.subjectId))return res.status(400).json({error:'Choose a valid textbook subject.'});
+    const restoreDocumentId = typeof body.restoreDocumentId === 'string' ? body.restoreDocumentId : undefined;
+    if (restoreDocumentId && owner.role !== 'admin') return res.sendStatus(403);
+    if (restoreDocumentId && !state.documents.some(doc => doc.id === restoreDocumentId && doc.contentHash))
+      return res.status(409).json({ error: 'The indexed textbook needs a recorded hash before its original can be restored.' });
+    if (!state.subjects.some(subject => subject.id === body.subjectId)) return res.status(400).json({ error: 'Choose a valid textbook subject.' });
     const fileName = String(body.fileName || '');
     const mimeType = String(body.mimeType || 'application/pdf');
     const fileSize = Number(body.fileSize || 0);
@@ -2367,27 +2386,27 @@ export async function startServer() {
     }
   );
 
-  const jobs = new Map<string,{ownerId:string,jobId?:string,page:number,total:number,result?:{status:number,payload:Record<string,unknown>}}>();
-  const pendingUploadRunners = new Map<string,(checkpoint:(patch:Partial<{status:'queued'|'running'|'paused_memory'|'completed'|'failed',stage:string,processed:number,total:number,nextPage:number,error:string}>)=>void)=>Promise<void>>();
+  const jobs = new Map<string, { ownerId: string, jobId?: string, page: number, total: number, result?: { status: number, payload: Record<string, unknown> } }>();
+  const pendingUploadRunners = new Map<string, (checkpoint: (patch: Partial<{ status: 'queued' | 'running' | 'paused_memory' | 'completed' | 'failed', stage: string, processed: number, total: number, nextPage: number, error: string }>) => void) => Promise<void>>();
   app.post('/api/documents/upload/:uploadId/complete', async (req, res) => {
     const uploadId = String(req.params.uploadId || '');
-    if(!/^upl-[0-9]+-[a-z0-9]+$/.test(uploadId))return res.sendStatus(400);
-    const manifest=path.join(TMP_UPLOADS_DIR,uploadId+'.job.json');
-    const receipt=path.join(TMP_UPLOADS_DIR,uploadId+'.done.json');
-    if(fs.existsSync(receipt)){
-      const saved=JSON.parse(await fs.promises.readFile(receipt,'utf8'));
-      if(saved.ownerId!==req.body?.ownerId)return res.sendStatus(403);
-      const document=state.documents.find(d=>d.id===saved.documentId);
-      if(document)return res.status(201).json({document,chunkCount:document.chunkCount,jobId:saved.jobId});
+    if (!/^upl-[0-9]+-[a-z0-9]+$/.test(uploadId)) return res.sendStatus(400);
+    const manifest = path.join(TMP_UPLOADS_DIR, uploadId + '.job.json');
+    const receipt = path.join(TMP_UPLOADS_DIR, uploadId + '.done.json');
+    if (fs.existsSync(receipt)) {
+      const saved = JSON.parse(await fs.promises.readFile(receipt, 'utf8'));
+      if (saved.ownerId !== req.body?.ownerId) return res.sendStatus(403);
+      const document = state.documents.find(d => d.id === saved.documentId);
+      if (document) return res.status(201).json({ document, chunkCount: document.chunkCount, jobId: saved.jobId });
     }
     const existing = jobs.get(uploadId);
-    if(existing){
-      if(existing.ownerId !== req.body?.ownerId)return res.sendStatus(403);
-      if(existing.result)return res.status(existing.result.status).json(existing.result.payload);
-      return res.status(202).json({jobId:existing.jobId,page:existing.page,total:existing.total});
+    if (existing) {
+      if (existing.ownerId !== req.body?.ownerId) return res.sendStatus(403);
+      if (existing.result) return res.status(existing.result.status).json(existing.result.payload);
+      return res.status(202).json({ jobId: existing.jobId, page: existing.page, total: existing.total });
     }
-    const session:PendingPdfUpload|undefined = pendingPdfUploads.get(uploadId) ||
-      (fs.existsSync(manifest)?JSON.parse(fs.readFileSync(manifest,'utf8')):undefined);
+    const session: PendingPdfUpload | undefined = pendingPdfUploads.get(uploadId) ||
+      (fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, 'utf8')) : undefined);
     if (!session) {
       return res.status(404).json({
         error: 'Upload session expired or not found. Please upload the PDF again.',
@@ -2403,82 +2422,82 @@ export async function startServer() {
       });
     }
 
-    if(session.receivedBytes !== session.expectedSize)return res.status(409).json({error:'Upload is incomplete.'});
+    if (session.receivedBytes !== session.expectedSize) return res.status(409).json({ error: 'Upload is incomplete.' });
     type Job = NonNullable<ReturnType<typeof jobs.get>>;
-    const job:Job={ownerId:owner.id,page:0,total:0};
-    const background=session.expectedSize>=8*1024*1024;
-    const runInQueue=background || isLowMemoryEnvironment();
-    let activeCheckpoint:((patch:Partial<{status:'queued'|'running'|'paused_memory'|'completed'|'failed',stage:string,processed:number,total:number,nextPage:number,error:string}>)=>void)|undefined;
-    let lastCheckpointPage=0;
-    const run=async()=>{
-    try {
-      let buffer:Buffer;
-      if(background){
-        const file=await fs.promises.open(session.filePath,'r');
-        try{buffer=Buffer.alloc(1024);await file.read(buffer,0,1024,0)}finally{await file.close()}
-      }else buffer=await fs.promises.readFile(session.filePath);
-      const result = await finalizePdfDocumentIngestion({
-        owner,
-        onPage:(page,total)=>{
-          Object.assign(job,{page,total});
-          if(activeCheckpoint && (page===total || page-lastCheckpointPage>=20 || page===1)){
-            lastCheckpointPage=page;
-            activeCheckpoint({processed:page,total,nextPage:page+1,stage:`Indexed ${page}/${total} pages`});
-          }
-        },
-        buffer,
-        sourceFilePath: session.filePath,
-        restoreDocumentId: session.restoreDocumentId,
-        fileName: session.fileName,
-        mimeType: session.mimeType,
-        fileSize: session.receivedBytes,
-        title: session.title,
-        author: session.author,
-        subjectId: session.subjectId,
-        category: session.category,
-        printedPageOffset: session.printedPageOffset,
-        sharedClassIds: session.sharedClassIds,
-      });
+    const job: Job = { ownerId: owner.id, page: 0, total: 0 };
+    const background = session.expectedSize >= 8 * 1024 * 1024;
+    const runInQueue = background || isLowMemoryEnvironment();
+    let activeCheckpoint: ((patch: Partial<{ status: 'queued' | 'running' | 'paused_memory' | 'completed' | 'failed', stage: string, processed: number, total: number, nextPage: number, error: string }>) => void) | undefined;
+    let lastCheckpointPage = 0;
+    const run = async () => {
+      try {
+        let buffer: Buffer;
+        if (background) {
+          const file = await fs.promises.open(session.filePath, 'r');
+          try { buffer = Buffer.alloc(1024); await file.read(buffer, 0, 1024, 0) } finally { await file.close() }
+        } else buffer = await fs.promises.readFile(session.filePath);
+        const result = await finalizePdfDocumentIngestion({
+          owner,
+          onPage: (page, total) => {
+            Object.assign(job, { page, total });
+            if (activeCheckpoint && (page === total || page - lastCheckpointPage >= 20 || page === 1)) {
+              lastCheckpointPage = page;
+              activeCheckpoint({ processed: page, total, nextPage: page + 1, stage: `Indexed ${page}/${total} pages` });
+            }
+          },
+          buffer,
+          sourceFilePath: session.filePath,
+          restoreDocumentId: session.restoreDocumentId,
+          fileName: session.fileName,
+          mimeType: session.mimeType,
+          fileSize: session.receivedBytes,
+          title: session.title,
+          author: session.author,
+          subjectId: session.subjectId,
+          category: session.category,
+          printedPageOffset: session.printedPageOffset,
+          sharedClassIds: session.sharedClassIds,
+        });
 
-      pendingPdfUploads.delete(uploadId);
-      if(runInQueue && result.status===201){
-        const document=result.payload.document as AcademicDocument;
-        fs.writeFileSync(receipt+'.tmp',JSON.stringify({ownerId:owner.id,documentId:document.id,jobId:job.jobId}));
-        fs.renameSync(receipt+'.tmp',receipt);
-        fs.rmSync(manifest,{force:true});
-      }
-      if ((!runInQueue || result.status===201) && fs.existsSync(session.filePath)) {
-        try {
-          fs.unlinkSync(session.filePath);
-        } catch {
-          // Ignore cleanup errors
+        pendingPdfUploads.delete(uploadId);
+        if (runInQueue && result.status === 201) {
+          const document = result.payload.document as AcademicDocument;
+          fs.writeFileSync(receipt + '.tmp', JSON.stringify({ ownerId: owner.id, documentId: document.id, jobId: job.jobId }));
+          fs.renameSync(receipt + '.tmp', receipt);
+          fs.rmSync(manifest, { force: true });
         }
-      }
+        if ((!runInQueue || result.status === 201) && fs.existsSync(session.filePath)) {
+          try {
+            fs.unlinkSync(session.filePath);
+          } catch {
+            // Ignore cleanup errors
+          }
+        }
 
-      return result;
-    } catch (err: unknown) {
-      cleanupPendingPdfUpload(uploadId);
-      return {status:err instanceof PdfPipelineError ? err.statusCode : 500,payload:{error:err instanceof Error ? err.message : 'PDF indexing failed.'}};
-    }
+        return result;
+      } catch (err: unknown) {
+        cleanupPendingPdfUpload(uploadId);
+        return { status: err instanceof PdfPipelineError ? err.statusCode : 500, payload: { error: err instanceof Error ? err.message : 'PDF indexing failed.' } };
+      }
     };
-    if(runInQueue){
-      fs.writeFileSync(manifest+'.tmp',JSON.stringify(session));
-      fs.renameSync(manifest+'.tmp',manifest);
-      jobs.set(uploadId,job);
+    if (runInQueue) {
+      fs.writeFileSync(manifest + '.tmp', JSON.stringify(session));
+      fs.renameSync(manifest + '.tmp', manifest);
+      jobs.set(uploadId, job);
       pendingPdfUploads.delete(uploadId);
-      pendingUploadRunners.set(uploadId, async (checkpoint)=>{
-        activeCheckpoint=checkpoint;
-        checkpoint({stage:`Extracting ${session.fileName}…`});
-        const out=await run();
-        job.result={...out, payload:{...out.payload, jobId: job.jobId}};
-        setTimeout(()=>jobs.delete(uploadId),3600000).unref();
-        if(out.status>=400){
-          const msg=typeof out.payload?.error==='string'?out.payload.error:`Upload failed (HTTP ${out.status})`;
+      pendingUploadRunners.set(uploadId, async (checkpoint) => {
+        activeCheckpoint = checkpoint;
+        checkpoint({ stage: `Extracting ${session.fileName}…` });
+        const out = await run();
+        job.result = { ...out, payload: { ...out.payload, jobId: job.jobId } };
+        setTimeout(() => jobs.delete(uploadId), 3600000).unref();
+        if (out.status >= 400) {
+          const msg = typeof out.payload?.error === 'string' ? out.payload.error : `Upload failed (HTTP ${out.status})`;
           throw new Error(msg);
         }
-        const doc=(out.payload as Record<string, unknown>)?.document as AcademicDocument|undefined;
-        const pages=doc?.totalPdfPages||job.total||0;
-        checkpoint({processed:pages,total:pages,nextPage:pages+1,stage:`Indexed ${pages} pages`});
+        const doc = (out.payload as Record<string, unknown>)?.document as AcademicDocument | undefined;
+        const pages = doc?.totalPdfPages || job.total || 0;
+        checkpoint({ processed: pages, total: pages, nextPage: pages + 1, stage: `Indexed ${pages} pages` });
       });
       const durableJob = enqueueDurableJob({
         kind: 'pdf_ingest',
@@ -2487,10 +2506,10 @@ export async function startServer() {
         label: `Ingest ${session.fileName}`,
         total: 0,
       });
-      job.jobId=durableJob.jobId;
-      return res.status(202).json({jobId:durableJob.jobId,page:0,total:0});
+      job.jobId = durableJob.jobId;
+      return res.status(202).json({ jobId: durableJob.jobId, page: 0, total: 0 });
     }
-    const result=await run();
+    const result = await run();
     return res.status(result.status).json(result.payload);
   });
 
@@ -2717,9 +2736,9 @@ export async function startServer() {
       rubric: Array.isArray(rubric) && rubric.length > 0
         ? rubric
         : [
-            { criterion: 'Conceptual correctness', maxPoints: Math.round(Number(maxMarks) * 0.6) },
-            { criterion: 'Analysis & documentation', maxPoints: Number(maxMarks) - Math.round(Number(maxMarks) * 0.6) },
-          ],
+          { criterion: 'Conceptual correctness', maxPoints: Math.round(Number(maxMarks) * 0.6) },
+          { criterion: 'Analysis & documentation', maxPoints: Number(maxMarks) - Math.round(Number(maxMarks) * 0.6) },
+        ],
     };
     state.assignments.unshift(newAsgn);
     state.notifications.unshift({
@@ -2739,7 +2758,7 @@ export async function startServer() {
   app.post('/api/assignments/:id/submit', (req, res) => {
     const handleSubmission = () => {
       const { submissionText = '', fileName = '' } = req.body || {};
-      const studentId=res.locals.user?.id ?? req.body?.studentId;
+      const studentId = res.locals.user?.id ?? req.body?.studentId;
       const student = state.users.find((u) => u.id === studentId);
       const assignment = state.assignments.find((a) => a.id === req.params.id);
       if (!student || !assignment) {
@@ -3009,7 +3028,7 @@ export async function startServer() {
   app.post('/api/saved-explanations', (req, res) => {
     const { documentId, documentTitle, pdfPage, printedLabel, title, content, citations = [] } = req.body || {};
     const saved = {
-      ownerId:res.locals.user?.id,
+      ownerId: res.locals.user?.id,
       id: `saved-${Date.now()}`,
       documentId,
       documentTitle,
@@ -3031,7 +3050,7 @@ export async function startServer() {
       return res.status(400).json({ error: 'Enter a doubt title and detailed question.' });
     }
     // Automatically run page-aware retrieval to suggest a textbook reference!
-    const subjectDoc = state.documents.find((d) => d.subjectCode === subjectCode && (!accounts || d.sharedClassIds.length && canAccessDocument(res.locals.user,d)));
+    const subjectDoc = state.documents.find((d) => d.subjectCode === subjectCode && (!accounts || d.sharedClassIds.length && canAccessDocument(res.locals.user, d)));
     const topCitation = subjectDoc ? retrieveEvidence(`${title} ${body}`, subjectDoc).citations[0] : undefined;
 
     const post = {
@@ -3044,12 +3063,12 @@ export async function startServer() {
       isResolved: false,
       aiSuggestedCitation: topCitation
         ? {
-            documentId: topCitation.documentId,
-            documentTitle: topCitation.documentTitle,
-            pdfPage: topCitation.pdfPage,
-            printedLabel: topCitation.printedLabel,
-            excerpt: topCitation.excerpt,
-          }
+          documentId: topCitation.documentId,
+          documentTitle: topCitation.documentTitle,
+          pdfPage: topCitation.pdfPage,
+          printedLabel: topCitation.printedLabel,
+          excerpt: topCitation.excerpt,
+        }
         : undefined,
       replies: [],
       createdAt: new Date().toISOString(),
@@ -3177,9 +3196,9 @@ export async function startServer() {
     const parsedModules = Array.isArray(modules)
       ? modules.map((m) => String(m).trim()).filter(Boolean)
       : String(modules || '')
-          .split(',')
-          .map((m) => m.trim())
-          .filter(Boolean);
+        .split(',')
+        .map((m) => m.trim())
+        .filter(Boolean);
 
     const slug = normalizedCode.toLowerCase().replace(/[^a-z0-9]+/g, '-');
     const subject: Subject = {
@@ -3270,9 +3289,9 @@ export async function startServer() {
       const parsedModules = Array.isArray(item?.modules)
         ? item.modules.map((m: unknown) => String(m).trim()).filter(Boolean)
         : String(item?.modules || '')
-            .split(/[;|,]/)
-            .map((m) => m.trim())
-            .filter(Boolean);
+          .split(/[;|,]/)
+          .map((m) => m.trim())
+          .filter(Boolean);
 
       const slug = normalizedCode.toLowerCase().replace(/[^a-z0-9]+/g, '-');
       const subject: Subject = {
@@ -3550,7 +3569,10 @@ export async function startServer() {
       if (!forceReextract) {
         const cached = await getSubjectDataset(req.params.code);
         const hasPending = cached.papers.some((p) => p.processingStatus === 'pending');
-        if ((cached.status === 'ready' || cached.status === 'partial') && cached.currentVersion > 0 && !hasPending) {
+        const hasLineParseFailure = cached.papers.some(
+          (p) => p.processingStatus === 'extraction_failed' && /Q\.1–Q\.10/i.test(p.processingNote || '')
+        );
+        if ((cached.status === 'ready' || cached.status === 'partial') && cached.currentVersion > 0 && !hasPending && !hasLineParseFailure) {
           return res.json({ dataset: cached, collectionSummary: buildSummary(cached), cached: true });
         }
       }
@@ -3722,8 +3744,8 @@ export async function startServer() {
         : 'model';
       const selectedModules = Array.isArray(body.selectedModules)
         ? (body.selectedModules as unknown[])
-            .map((m: unknown) => Number(m))
-            .filter((m: number): m is 1 | 2 | 3 | 4 | 5 => [1, 2, 3, 4, 5].includes(m))
+          .map((m: unknown) => Number(m))
+          .filter((m: number): m is 1 | 2 | 3 | 4 | 5 => [1, 2, 3, 4, 5].includes(m))
         : undefined;
       const targetMarks = body.targetMarks ? Number(body.targetMarks) : undefined;
       const includeAnswerKey = body.includeAnswerKey !== false;
@@ -3838,8 +3860,8 @@ export async function startServer() {
         viewerId: viewer?.id,
         viewerRole: viewer?.role,
         preferredTextbookId,
-        excludedSourceIds: Array.isArray(body.excludedSourceIds) ? body.excludedSourceIds.filter((id:unknown)=>typeof id==='string') : [],
-        campusDocuments: accounts ? visibleState(state,res.locals.user).documents : state.documents,
+        excludedSourceIds: Array.isArray(body.excludedSourceIds) ? body.excludedSourceIds.filter((id: unknown) => typeof id === 'string') : [],
+        campusDocuments: accounts ? visibleState(state, res.locals.user).documents : state.documents,
         userRolesById: getUserRolesById(),
         geminiClient: getGeminiClient(),
         geminiModel: state.settings.generationModel || 'gemini-4-hydrogen',
@@ -4219,10 +4241,10 @@ export async function startServer() {
         statusResult.resource.processingStatus === 'failed';
       const inventory = includeInventory
         ? await getSubjectChatbotInventory(req.params.code, state.documents, {
-            viewerId: viewer?.id,
-            viewerRole: viewer?.role,
-            userRolesById: getUserRolesById(),
-          })
+          viewerId: viewer?.id,
+          viewerRole: viewer?.role,
+          userRolesById: getUserRolesById(),
+        })
         : undefined;
 
       return res.json({
@@ -4432,7 +4454,7 @@ export async function startServer() {
   app.get('/api/exam-intelligence/subject/:code/resources/:resourceId/pdf', (req, res) => {
     const userId = res.locals.user?.id ?? (typeof req.query.userId === 'string' ? req.query.userId.trim() : '');
     const viewer = userId ? state.users.find((u) => u.id === userId) : undefined;
-    const result = getSubjectResourcePdfBinary(
+    const result = getSubjectResourcePdfFile(
       req.params.code,
       req.params.resourceId,
       viewer?.id,
@@ -4441,7 +4463,6 @@ export async function startServer() {
     if (result.ok === false) {
       return res.status(result.status).json({ error: result.error });
     }
-    const buf = result.buffer;
     const forceDownload = req.query.download === '1';
     const safeFileName = path.basename(result.fileName).replace(/["\r\n]/g, '');
 
@@ -4456,9 +4477,7 @@ export async function startServer() {
     res.setHeader('X-PDF-Pages', String(result.pageCount));
     res.setHeader('X-PDF-Filename', safeFileName);
     res.setHeader('Cache-Control', 'private, max-age=3600');
-    res.status(200);
-    res.setHeader('Content-Length', String(buf.length));
-    return res.end(buf);
+    return res.sendFile(result.filePath, { acceptRanges: true, cacheControl: false });
   });
 
   app.post('/api/exam-intelligence/generate-paper', async (req, res) => {
@@ -4476,8 +4495,8 @@ export async function startServer() {
 
       const safeModules = Array.isArray(selectedModules)
         ? selectedModules
-            .map((m: unknown) => Number(m))
-            .filter((m): m is 1 | 2 | 3 | 4 | 5 => [1, 2, 3, 4, 5].includes(m))
+          .map((m: unknown) => Number(m))
+          .filter((m): m is 1 | 2 | 3 | 4 | 5 => [1, 2, 3, 4, 5].includes(m))
         : undefined;
 
       const paper = await generateAiPracticePaper({
@@ -4658,7 +4677,7 @@ export async function startServer() {
           subjectCode: String(subjectCode),
           customUrl: customUrl ? String(customUrl) : undefined,
           examState: state.examIntelligence,
-        }).catch(() => {});
+        }).catch(() => { });
       }
 
       state.examIntelligence.syncHistory = syncOutcome.dashboard.syncHistory.slice(0, 20);
@@ -4759,7 +4778,7 @@ export async function startServer() {
     app.use(vite.middlewares);
   }
 
-  if(process.env.NODE_TEST_CONTEXT)return app;
+  if (process.env.NODE_TEST_CONTEXT) return app;
   // Hydrate durable queue checkpoints from Neon PostgreSQL and register all single-concurrency handlers BEFORE accepting traffic
   if (!phoneDemo) {
     await hydrateJobsFromNeon().catch(() => undefined);
@@ -4878,10 +4897,10 @@ export async function startServer() {
       });
     });
   }
-  const host = process.env.NODE_ENV==='production' ? '0.0.0.0' : '127.0.0.1';
+  const host = process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1';
   const server = app.listen(PORT, host, () => {
     console.log(`CampusConnect server listening on ${host}:${PORT}`);
-    if(phoneDemo)return;
+    if (phoneDemo) return;
     // Automatically keep VTU Circle / VTU Sync catalog updated if empty or >24h stale
     startAutoCatalogRefreshScheduler();
     resumePendingJobs();
@@ -4915,4 +4934,4 @@ export async function startServer() {
   process.once('SIGTERM', shutdown);
 }
 
-if(!process.env.NODE_TEST_CONTEXT) void startServer();
+if (!process.env.NODE_TEST_CONTEXT) void startServer();

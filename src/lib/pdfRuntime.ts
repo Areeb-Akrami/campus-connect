@@ -107,6 +107,37 @@ export async function extractPdfPagesFromBufferViaPython(
   }
 }
 
+export async function extractPdfLinesFromBufferViaPython(
+  buffer: Buffer,
+  maxPages = 12
+): Promise<{ totalPages: number; pages: PyPdfPageBatchItem[] }> {
+  const tmpFile = path.join(os.tmpdir(), `cc-pylines-${process.pid}-${Date.now()}-${Math.random().toString(36).slice(2, 6)}.pdf`);
+  fs.writeFileSync(tmpFile, buffer);
+  try {
+    const info = await getPdfInfoViaPython(tmpFile);
+    if (info.isEncrypted) {
+      throw new Error('PASSWORD_PROTECTED');
+    }
+    const py = await resolvePythonBinary();
+    const targetEnd = Math.min(info.totalPages, maxPages);
+    const { stdout } = await execFileAsync(
+      py,
+      [HELPER_PATH, 'extract_lines', tmpFile, '1', String(targetEnd)],
+      {
+        timeout: 45000,
+        maxBuffer: 24 * 1024 * 1024,
+      }
+    );
+    return JSON.parse(stdout.trim()) as { totalPages: number; pages: PyPdfPageBatchItem[] };
+  } finally {
+    try {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    } catch {
+      // ignore cleanup error
+    }
+  }
+}
+
 export async function renderSinglePageToPngBase64(
   pdfPath: string,
   pageNum: number,
