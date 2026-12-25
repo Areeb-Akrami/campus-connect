@@ -92,7 +92,7 @@ export const PortalShell: React.FC<PortalShellProps> = ({
             Workspace View
           </p>
           <div className="mt-1.5 grid grid-cols-3 gap-1 rounded-lg bg-[#E5E2DC]/70 dark:bg-[#1D2025] p-1">
-            {(['student', 'teacher', 'admin'] as UserRole[]).map((r) => (
+            {(['student', 'teacher', 'admin'] as UserRole[]).filter(r=>!import.meta.env.PROD || currentUser.role===r).map((r) => (
               <button
                 key={r}
                 type="button"
@@ -316,7 +316,7 @@ export const PortalShell: React.FC<PortalShellProps> = ({
             </div>
 
             <div className="mt-4 grid grid-cols-3 gap-1 rounded-lg bg-[#EFECE5] dark:bg-[#1D2025] p-1">
-              {(['student', 'teacher', 'admin'] as UserRole[]).map((r) => (
+              {(['student', 'teacher', 'admin'] as UserRole[]).filter(r=>!import.meta.env.PROD || currentUser.role===r).map((r) => (
                 <button
                   key={r}
                   type="button"

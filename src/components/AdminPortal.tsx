@@ -477,7 +477,7 @@ export const AdminPortal: React.FC = () => {
               {pendingTeachers.length === 0 ? (
                 <div className="p-6 text-sm text-[#57534E] dark:text-[#A1A1AA] flex items-center gap-2">
                   <ShieldCheck className="h-4 w-4 text-[#1B5E4B] dark:text-[#34A07D]" />
-                  All faculty accounts are verified. Public signup remains restricted to student roles.
+                  All faculty accounts are verified. Students can register with an invitation. Faculty registrations require approval.
                 </div>
               ) : (
                 pendingTeachers.map((u) => (
@@ -1015,7 +1015,7 @@ export const AdminPortal: React.FC = () => {
             className="rounded-xl border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-6 space-y-4"
           >
             <div>
-              <label htmlFor="cfg-gen" className="block text-xs font-medium">Primary AI Model (Gemini API)</label>
+              <label htmlFor="cfg-gen" className="block text-xs font-medium">Configured Gemini model (answers show the model used)</label>
               <select
                 id="cfg-gen"
                 value={genModel}
@@ -1207,7 +1207,7 @@ export const AdminPortal: React.FC = () => {
                           >
                             {src.syncInProgress
                               ? `VERIFYING ${src.activeJobProcessed}/${src.activeJobTotal}`
-                              : 'READY'}
+                              : src.pendingProcessing || src.failedDownloads ? 'INCOMPLETE' : 'READY'}
                           </span>
                         </div>
 
@@ -1219,7 +1219,7 @@ export const AdminPortal: React.FC = () => {
                             { label: isCircle ? 'PYQs Discovered' : 'Schemes Discovered', value: src.documentsDiscovered },
                             { label: 'PDFs Downloaded', value: src.pdfsDownloaded },
                             { label: 'PDFs Verified', value: src.pdfsVerified },
-                            { label: 'PDFs Indexed', value: src.pdfsIndexed },
+                            { label: 'Catalog entries indexed', value: src.pdfsIndexed },
                             { label: 'Pending Queue', value: src.pendingProcessing },
                             { label: 'Failed Downloads', value: src.failedDownloads },
                           ].map((metric) => (

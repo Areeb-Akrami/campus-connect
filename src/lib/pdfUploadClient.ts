@@ -81,6 +81,24 @@ async function parseJsonResponse(
  * (supporting up to 100 MB behind 32 MB ingress proxies), triggering page-by-page text
  * extraction, OCR fallback, original diagram extraction, and searchable RAG indexing.
  */
+export async function awaitTextbookIndex(uploadId:string,ownerId:string,onPage?:(page:number,total:number)=>void){
+  const complete = () => fetch(
+    `/api/documents/upload/${encodeURIComponent(uploadId)}/complete`,
+    {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ownerId: ownerId }),
+    }
+  );
+  let completeParsed = await parseJsonResponse(await complete(), 'extraction and diagram indexing');
+  while(completeParsed.status===202){
+    onPage?.(Number(completeParsed.payload.page),Number(completeParsed.payload.total));
+    await new Promise(resolve=>setTimeout(resolve,2000));
+    completeParsed=await parseJsonResponse(await complete(),'indexing');
+  }
+  return completeParsed;
+}
+
 export async function uploadPdfTextbookChunked(params: {
   file: File;
   ownerId: string;
@@ -91,6 +109,7 @@ export async function uploadPdfTextbookChunked(params: {
   printedPageOffset?: number;
   sharedClassIds?: string[];
   onStageChange?: (stage: UploadPipelineStage) => void;
+  onPage?: (page:number,total:number)=>void;
   onProgress?: (percent: number) => void;
 }): Promise<PdfUploadSuccess> {
   const validation = await validateSelectedPdfFile(params.file);
@@ -164,15 +183,7 @@ export async function uploadPdfTextbookChunked(params: {
   params.onProgress?.(100);
   params.onStageChange?.('extracting');
 
-  const completeRes = await fetch(
-    `/api/documents/upload/${encodeURIComponent(uploadId)}/complete`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ ownerId: params.ownerId }),
-    }
-  );
-  const completeParsed = await parseJsonResponse(completeRes, 'extraction and diagram indexing');
+  const completeParsed=await awaitTextbookIndex(uploadId,params.ownerId,params.onPage);
   if (!completeParsed.ok) {
     throw new Error(
       completeParsed.payload?.error ||

@@ -33,7 +33,8 @@ export const PdfUploadModal: React.FC<PdfUploadModalProps> = ({
 
   const [selectedPdf, setSelectedPdf] = useState<File | null>(null);
   const [title, setTitle] = useState('');
-  const [subjectId, setSubjectId] = useState(state.subjects[0]?.id || 'sub-cs501');
+  const [subjectId, setSubjectId] = useState('');
+  const [pageProgress,setPageProgress]=useState('');
   const [printedPageOffset, setPrintedPageOffset] = useState(0);
   const [dragActive, setDragActive] = useState(false);
   const [stage, setStage] = useState<UploadPipelineStage>('idle');
@@ -95,6 +96,7 @@ export const PdfUploadModal: React.FC<PdfUploadModalProps> = ({
         category: 'textbook',
         printedPageOffset,
         sharedClassIds: currentUser.role === 'student' ? [] : ['cls-cse-5a', 'cls-cse-5b'],
+        onPage:(page,total)=>setPageProgress(total ? `Reading page ${page} of ${total}` : 'Queued for indexing'),
         onStageChange: setStage,
         onProgress: setUploadPercent,
       });
@@ -218,11 +220,13 @@ export const PdfUploadModal: React.FC<PdfUploadModalProps> = ({
               </label>
               <select
                 id="modal-pdf-subject"
+                required
                 value={subjectId}
                 disabled={isBusy}
                 onChange={(e) => setSubjectId(e.target.value)}
                 className="mt-1 w-full rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-3 py-2 text-xs focus:border-[#1B5E4B] focus:outline-none"
               >
+                <option value="">Choose the textbook subject</option>
                 {state.subjects.map((sub) => (
                   <option key={sub.id} value={sub.id}>
                     {sub.code} · {sub.title}
@@ -255,7 +259,7 @@ export const PdfUploadModal: React.FC<PdfUploadModalProps> = ({
                 <span className="inline-flex items-center gap-2 font-medium text-[#18181B] dark:text-[#F4F4F5]">
                   <Loader2 className="h-3.5 w-3.5 animate-spin text-[#1B5E4B] dark:text-[#34A07D]" />
                   {stage === 'uploading' && `Uploading PDF (${uploadPercent}%)...`}
-                  {stage === 'extracting' && 'Extracting pages, headings, and original textbook diagrams...'}
+                  {stage === 'extracting' && (pageProgress || 'Processing uploaded PDF…')}
                   {stage === 'indexing' && 'Building searchable text & figure index...'}
                 </span>
                 <span className="font-mono text-[11px] tabular-nums text-[#57534E] dark:text-[#A1A1AA]">

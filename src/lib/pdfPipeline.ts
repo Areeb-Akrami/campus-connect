@@ -351,6 +351,7 @@ export interface PdfExtractionOptions {
   /** Optional subset of 1-indexed PDF pages to re-process during OCR retry */
   targetPages?: number[];
   /** Cap inline OCR attempts per request to avoid HTTP timeouts on huge scanned books */
+  onPage?: (page:number,total:number)=>void;
   maxInlineOcrPages?: number;
 }
 
@@ -463,6 +464,7 @@ export async function extractPdfPagesWithOcr(
 
   try {
     for (const pdfPageNum of pageNumbersToExtract) {
+      options.onPage?.(pdfPageNum,totalPages);
       let extractedText = '';
       let hasDiagramSignal = false;
       let hasExplicitCaption = false;

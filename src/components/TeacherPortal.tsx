@@ -1,3 +1,4 @@
+import {awaitTextbookIndex} from '../lib/pdfUploadClient';
 import React, { useRef, useState } from 'react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import {
@@ -284,15 +285,7 @@ export const TeacherPortal: React.FC = () => {
       setUploadPercent(100);
       setPipelineStage('extracting');
 
-      const completeRes = await fetch(
-        `/api/documents/upload/${encodeURIComponent(uploadId)}/complete`,
-        {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ ownerId: currentUser.id }),
-        }
-      );
-      const responseData = await parseJsonResponse(completeRes, 'extraction and indexing');
+      const responseData=await awaitTextbookIndex(uploadId,currentUser.id);
 
       if (!responseData.ok) {
         const errMsg = responseData.payload?.error || 'PDF upload and extraction failed.';

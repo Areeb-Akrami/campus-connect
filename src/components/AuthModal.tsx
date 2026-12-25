@@ -15,6 +15,7 @@ export const AuthModal: React.FC<AuthModalProps> = ({ open, initialMode = 'login
   const navigate = useNavigate();
   const { setCurrentUser, refreshState, showToast, switchRolePreview } = useCampus();
   const [mode, setMode] = useState<'login' | 'register'>(initialMode);
+  React.useEffect(()=>{if(open)setMode(initialMode)},[open,initialMode]);
   const [fullName, setFullName] = useState('');
   const [invitation,setInvitation]=useState('');
   const [email, setEmail] = useState(import.meta.env.PROD?'':'priya.nair@campus.edu');
