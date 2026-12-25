@@ -91,7 +91,7 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
   const [missing, setMissing] = useState(false);
   const [error, setError] = useState('');
   const [width, setWidth] = useState(0);
-  const [fit, setFit] = useState(true);
+  const [fit, setFit] = useState<'width'|'page'|null>('width');
   const [zoom, setZoom] = useState(100);
   const [outline, setOutline] = useState(false);
   const [query, setQuery] = useState('');
@@ -163,7 +163,10 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
     target.replaceChildren(canvas);
     void pdf.getPage(page).then(async p => {
       if (disposed) return;
-      const scale = (fit ? width / p.getViewport({ scale: 1 }).width : 1) * zoom / 100;
+      const native=p.getViewport({scale:1});
+      const fitWidth=Math.max(1,width-16)/native.width;
+      const availableHeight=Math.max(1,(host.current?.clientHeight ?? 0)-16);
+      const scale=(fit==='page'?Math.min(fitWidth,availableHeight/native.height):fit==='width'?fitWidth:1)*zoom/100;
       const css = p.getViewport({ scale });
       const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(32000000 / (css.width * css.height)));
       const viewport = p.getViewport({ scale: scale * dpr });
@@ -217,8 +220,10 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
       <button aria-label="Zoom out" disabled={zoom <= 50} onClick={() => setZoom(zoom - 25)}>−</button>
       {zoom}%
       <button aria-label="Zoom in" disabled={zoom >= 400} onClick={() => setZoom(zoom + 25)}>+</button>
-      {!missing && <button aria-pressed={fit} className="aria-pressed:bg-emerald-700 aria-pressed:text-white"
-        onClick={() => { setFit(zoom === 100 ? !fit : true); setZoom(100); }}>Fit to width</button>}
+      {!missing && <button aria-pressed={fit==='width' && zoom===100} className="aria-pressed:bg-emerald-700 aria-pressed:text-white"
+        onClick={() => { setFit('width'); setZoom(100); }}>Fit to width</button>}
+      <button disabled={!pdf} aria-pressed={fit==='page' && zoom===100}
+        onClick={()=>{setFit('page');setZoom(100)}}>Fit page</button>
       <form className="flex min-w-0 flex-1 gap-1" onSubmit={e=>{e.preventDefault();setSearchQuery(query.trim())}}>
         <input type="search" className="min-w-0 flex-1 rounded border border-stone-400/40 p-1.5" placeholder="Find in original PDF"
           aria-label="Find in textbook" value={query} onChange={e=>{setQuery(e.target.value);if(!e.target.value)setSearchQuery('')}}/>
