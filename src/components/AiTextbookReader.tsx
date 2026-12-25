@@ -22,6 +22,7 @@ import {
 } from 'lucide-react';
 import { useCampus } from '../context/CampusContext';
 import type { AcademicDocument, AnswerMode, ChatMessage, ExamMarks, RagCitation } from '../types/campus';
+import {uploadPdfTextbookChunked} from '../lib/pdfUploadClient';
 import { TextbookCanvas } from './TextbookCanvas';
 import type { PdfHighlight } from '../types/campus';
 import { ReaderStudyPack } from './ReaderStudyPack';
@@ -73,7 +74,21 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
     Number.isInteger(initialPageParam) && initialPageParam >= 1 && initialPageParam <= activeDoc.totalPdfPages
       ? initialPageParam : activeDoc.pages[0]?.pdfPage ?? 1);
 
-  const [highlightedPassageId, setHighlightedPassageId] = useState<string | null>(null);
+  const [restoreStatus,setRestoreStatus]=useState('');
+  const [restoring,setRestoring]=useState(false);
+  const [pdfRevision,setPdfRevision]=useState(0);
+  async function restoreOriginal(file:File){
+    setRestoring(true);
+    try{
+      await uploadPdfTextbookChunked({file,ownerId:currentUser.id,subjectId:activeDoc.subjectId,restoreDocumentId:activeDoc.id,
+        onProgress:percent=>setRestoreStatus(`Uploading original PDF (${percent}%)`),
+        onStageChange:stage=>{if(stage==='extracting')setRestoreStatus('Verifying and storing the original PDF…')}});
+      await refreshState();
+      setPdfRevision(previous=>previous+1);
+      setRestoreStatus('Original PDF restored. Existing index preserved.');
+    }catch(error){setRestoreStatus(error instanceof Error?error.message:'Could not restore the original PDF.')}
+    finally{setRestoring(false)}
+  }
   const [splitPercent, setSplitPercent] = useState<number>(48);
   const [mobilePane, setMobilePane] = useState<'reader' | 'ai'>('reader');
 
@@ -304,7 +319,6 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
       pageObj?.passages.find((ps) => ps.contentType === 'diagram')?.id ||
       pageObj?.passages[0]?.id ||
       null;
-    setHighlightedPassageId(resolvedPassageId);
     setMobilePane('reader');
     showToast(
       `Opened PDF p.${pdfPage}${pageObj?.printedLabel ? ` · Printed p.${pageObj.printedLabel}` : ''}`
@@ -504,7 +518,6 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
           data.citations?.find((c: RagCitation) => c.pdfPage === targetPage) || data.citations?.[0];
         const primaryFigure = data.figures?.find((f: { pdfPage?: number }) => f.pdfPage === targetPage);
         if (primaryCitation) {
-          setHighlightedPassageId(primaryCitation.passageId);
         }
         if (primaryFigure?.bbox) {
           setActiveHighlight({
@@ -598,7 +611,6 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
             id="reader-doc-select"
             value={activeDoc.id}
             onChange={(e) => {
-              setHighlightedPassageId(null);
               navigate(`/reader/${e.target.value}`);
             }}
             className="min-w-0 flex-1 max-w-[140px] sm:max-w-sm truncate rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] px-2 sm:px-2.5 py-1.5 text-xs sm:text-sm font-semibold text-[#18181B] dark:text-[#F4F4F5] focus:border-[#1B5E4B] focus:outline-none"
@@ -670,142 +682,15 @@ function Reader({ activeDoc }: {activeDoc: AcademicDocument}) {
           } lg:flex min-h-0 min-w-0 flex-1 flex-col border-r border-[#E5E2DC] dark:border-[#26292E]`}
           data-testid="reader-pdf-pane"
         >
-          <TextbookCanvas doc={activeDoc} page={activePdfPage} jump={jumpToPdfPage}
+          {currentUser.role==='admin' && activeDoc.contentHash && <div className="border-b border-stone-300/40 px-3 py-2 text-xs">
+            <label>Restore matching original PDF <input type="file" accept=".pdf,application/pdf" disabled={restoring}
+              onChange={event=>{const file=event.target.files?.[0];event.target.value='';if(file)void restoreOriginal(file)}}/></label>
+            {restoreStatus && <p role="status">{restoreStatus}</p>}
+          </div>}
+          <TextbookCanvas key={pdfRevision} doc={activeDoc} page={activePdfPage} jump={jumpToPdfPage}
             highlight={activeHighlight} dismiss={()=>setActiveHighlight(null)}
-            onSnip={rightPaneTab==='studypack' || loading ? undefined : capture}>
-              {currentPageObj ? (
-                <article
-                  className="mx-auto max-w-2xl rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#FFFFFF] dark:bg-[#15171A] p-6 sm:p-10 shadow-xs"
-                >
-                  {/* Running folio header */}
-                  <div className="flex flex-wrap items-center justify-between gap-2 border-b border-[#E5E2DC] dark:border-[#26292E] pb-3 text-[11px] text-[#57534E] dark:text-[#A1A1AA]">
-                    <span className="font-medium truncate">{currentPageObj.chapter}</span>
-                    <span className="font-mono tabular-nums whitespace-nowrap">
-                      PDF Page {currentPageObj.pdfPage}
-                      {currentPageObj.printedLabel ? ` · Printed ${currentPageObj.printedLabel}` : ''}
-                      {currentPageObj.ocrApplied ? ' · OCR Verified' : ''}
-                    </span>
-                  </div>
+            onSnip={rightPaneTab==='studypack' || loading ? undefined : capture}/>
 
-                  <h1 className="mt-6 font-editorial text-2xl font-medium text-[#18181B] dark:text-[#F4F4F5]">
-                    {currentPageObj.section}
-                  </h1>
-
-                  <div className="mt-6 space-y-6">
-                    {currentPageObj.passages.map((passage) => {
-                      const isHighlighted = highlightedPassageId === passage.id;
-                      return (
-                        <div
-                          key={passage.id}
-                          id={`passage-${passage.id}`}
-                          data-highlighted={isHighlighted ? 'true' : 'false'}
-                          className={`rounded-lg transition-colors ${
-                            isHighlighted
-                              ? 'bg-[#E8F2EE] dark:bg-[#1B5E4B]/25 p-4 ring-1 ring-[#1B5E4B] dark:ring-[#34A07D]'
-                              : ''
-                          }`}
-                        >
-                          {isHighlighted && (
-                            <p className="mb-1.5 font-mono text-[11px] font-semibold text-[#1B5E4B] dark:text-[#34A07D]">
-                              Cited Supporting Passage · PDF p.{currentPageObj.pdfPage}
-                            </p>
-                          )}
-
-                          {passage.heading && (
-                            <h2 className="font-sans text-base font-semibold text-[#18181B] dark:text-[#F4F4F5]">
-                              {passage.heading}
-                            </h2>
-                          )}
-
-                          {passage.contentType === 'equation' ? (
-                            <div className="mt-2.5 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] p-4 font-mono text-[0.86em] leading-relaxed text-[#18181B] dark:text-[#F4F4F5]">
-                              {passage.text}
-                            </div>
-                          ) : passage.contentType === 'definition' ? (
-                            <div className="mt-2.5 rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2]/75 dark:bg-[#0D0E10]/70 p-4 text-[0.94em] leading-relaxed text-[#18181B] dark:text-[#F4F4F5]">
-                              {passage.text}
-                            </div>
-                          ) : (
-                            <p className="mt-2 text-[0.95em] leading-[1.7] text-[#27272A] dark:text-[#D4D4D8]">
-                              {passage.text}
-                            </p>
-                          )}
-
-                          {passage.tableRows && (
-                            <div className="mt-3 overflow-x-auto rounded-lg border border-[#E5E2DC] dark:border-[#26292E]">
-                              <table className="w-full text-left text-[0.84em]">
-                                <thead className="bg-[#F7F6F2] dark:bg-[#0D0E10] text-[#18181B] dark:text-[#F4F4F5]">
-                                  <tr>
-                                    {passage.tableRows[0].map((col) => (
-                                      <th key={col} className="px-3 py-2 font-semibold">
-                                        {col}
-                                      </th>
-                                    ))}
-                                  </tr>
-                                </thead>
-                                <tbody className="divide-y divide-[#E5E2DC] dark:divide-[#26292E]">
-                                  {passage.tableRows.slice(1).map((row, idx) => (
-                                    <tr key={idx}>
-                                      {row.map((cell, cIdx) => (
-                                        <td
-                                          key={cIdx}
-                                          className={`px-3 py-2 ${
-                                            cIdx === 0
-                                              ? 'font-medium text-[#18181B] dark:text-[#F4F4F5]'
-                                              : 'text-[#57534E] dark:text-[#A1A1AA]'
-                                          }`}
-                                        >
-                                          {cell}
-                                        </td>
-                                      ))}
-                                    </tr>
-                                  ))}
-                                </tbody>
-                              </table>
-                            </div>
-                          )}
-
-                          {passage.diagramUrl && (
-                            <figure className="mt-4 overflow-hidden rounded-lg border border-[#E5E2DC] dark:border-[#26292E] bg-[#F7F6F2] dark:bg-[#0D0E10] p-3">
-                              <img
-                                src={passage.diagramUrl}
-                                alt={passage.diagramCaption || passage.heading || 'Textbook schematic'}
-                                referrerPolicy="no-referrer"
-                                className="w-full rounded object-contain"
-                              />
-                              <figcaption className="mt-2.5 flex flex-wrap items-center justify-between gap-2 text-xs text-[#57534E] dark:text-[#A1A1AA]">
-                                <span>{passage.diagramCaption}</span>
-                                <button
-                                  type="button"
-                                  onClick={() => {
-                                    setRightPaneTab('chat');
-                                    setMobilePane('ai');
-                                    setQuestion(`Explain the diagram on PDF page ${currentPageObj.pdfPage}`);
-                                  }}
-                                  className="font-semibold text-[#1B5E4B] dark:text-[#34A07D] hover:underline whitespace-nowrap"
-                                >
-                                  Explain this diagram →
-                                </button>
-                              </figcaption>
-                            </figure>
-                          )}
-                        </div>
-                      );
-                    })}
-                  </div>
-
-                  {/* Page footer */}
-                  <div className="mt-10 flex items-center justify-between border-t border-[#E5E2DC] dark:border-[#26292E] pt-3 font-mono text-[11px] text-[#57534E] dark:text-[#A1A1AA] tabular-nums">
-                    <span>{activeDoc.author}</span>
-                    <span>{currentPageObj.printedLabel ?? currentPageObj.pdfPage}</span>
-                  </div>
-                </article>
-              ) : (
-                <div className="py-20 text-center text-sm text-[#57534E]">
-                  PDF p.{activePdfPage} has no indexed text.
-                </div>
-              )}
-          </TextbookCanvas>
         </section>
 
         {/* Desktop Drag Resize Handle */}

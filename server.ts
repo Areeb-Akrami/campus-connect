@@ -1,3 +1,4 @@
+import {saveOriginalPdf,serveStoredOriginal,deleteOriginalPdf} from './src/lib/originalPdfStore.ts';
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
 import {createInterface} from 'node:readline';
@@ -72,6 +73,7 @@ import {
   getNeonSyncStatus,
   initNeonSchema,
   isNeonConfigured,
+  flushNeonWrites,
   loadSnapshotFromNeon,
   saveSnapshotToNeonNow,
   scheduleNeonSnapshotSave,
@@ -181,6 +183,7 @@ const MAX_SUBMISSION_FILE_BYTES = 20 * 1024 * 1024; // 20 MB cap for PDF / image
 const CHUNK_UPLOAD_SIZE_BYTES = 4 * 1024 * 1024; // 4 MB chunks stay safely under Cloud Run's 32 MB request limit
 
 interface PendingPdfUpload {
+  restoreDocumentId?: string;
   uploadId: string;
   filePath: string;
   ownerId: string;
@@ -373,6 +376,7 @@ function removeDocumentArtifacts(docId: string): void {
     }
   }
   removeDocumentFiguresDir(docId);
+  void deleteOriginalPdf(docId).catch(() => undefined);
   void deleteObjectAsset({ key: `documents/${docId}.pdf` }).catch(() => undefined);
 }
 
@@ -847,7 +851,7 @@ export async function startServer() {
     const s3Ready = isS3Configured();
     for (const doc of state.documents) {
       const hasLocalPdf = fs.existsSync(path.join(UPLOADS_DIR, `${doc.id}.pdf`));
-      doc.hasPdfFile = hasLocalPdf || Boolean(s3Ready && doc.hasPdfFile);
+      doc.hasPdfFile = hasLocalPdf || Boolean((s3Ready || isNeonConfigured()) && doc.hasPdfFile);
     }
     if(phoneDemo && req.acceptsEncodings('gzip')){
       return res.type('json').vary('Accept-Encoding').set('Content-Encoding','gzip')
@@ -1570,7 +1574,7 @@ export async function startServer() {
         displayedFigures.splice(0,displayedFigures.length,{
           id:'forouzan-24-10',documentId:doc.id,pdfPage:790,printedPage:751,printedLabel:'751',figureNumber:'24.10',
           caption:'Connection establishment using three-way handshaking',description:'Original Figure 24.10',figureType:'sequence diagram',keywords:['TCP'],
-          imageUrl:'/api/documents/'+doc.id+'/figures/forouzan-24-10.png',width:706,height:452,bbox:[114,316,467,542],source:'layout_crop',createdAt:doc.createdAt
+          imageUrl:'/api/documents/'+doc.id+'/figures/forouzan-24-10.png',width:706,height:452,bbox:[514,225,881,922],source:'layout_crop',createdAt:doc.createdAt
         });
         finalDiagnostics.figuresDisplayed=displayedFigures.length;
         aiResult.text=[
@@ -1619,32 +1623,25 @@ export async function startServer() {
     res.json({ neon, sync: getNeonSyncStatus(), storage });
   });
 
+  app.get('/api/pdf-viewer-assets/:kind/:name',(req,res)=>{
+    const {kind,name}=req.params;
+    if(!['cmaps','standard_fonts','wasm','iccs'].includes(kind) || !/^[\w-]+\.(bcmap|ttf|pfb|wasm|icc|js)$/.test(name))return res.sendStatus(404);
+    return res.sendFile(path.join(path.dirname(fileURLToPath(import.meta.resolve('pdfjs-dist/package.json'))),kind,name),{maxAge:'1d'});
+  });
   app.get('/api/documents/:docId/pdf', async (req, res) => {
     const id = req.params.docId;
     if (!SAFE_ID_RE.test(id)) return res.status(400).json({error:'Invalid document ID.'});
-    const file = path.resolve(UPLOADS_DIR, id + '.pdf');
-    if (!file.startsWith(path.resolve(UPLOADS_DIR) + path.sep)) return res.sendStatus(400);
-    if (!state.documents.some(d => d.id === id))
-      return res.status(404).json({error:'Original PDF is not stored.'});
-    if (fs.lstatSync(file,{throwIfNoEntry:false})?.isFile()) {
-      res.set({'Content-Type':'application/pdf', 'Content-Disposition':'inline', 'Accept-Ranges':'bytes',
-        'Cache-Control':'private, no-cache', 'X-Content-Type-Options':'nosniff'});
-      return res.sendFile(file,{acceptRanges:true,cacheControl:false});
+    const doc=state.documents.find(d=>d.id===id);
+    if(!doc)return res.sendStatus(404);
+    if(accounts && (!res.locals.user || !canAccessDocument(res.locals.user,doc)))return res.sendStatus(403);
+    res.set({'Content-Type':'application/pdf','Content-Disposition':'inline','Accept-Ranges':'bytes',
+      'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff'});
+    const file=path.join(UPLOADS_DIR,id+'.pdf');
+    if(fs.lstatSync(file,{throwIfNoEntry:false})?.isFile())return res.sendFile(file,{acceptRanges:true,cacheControl:false});
+    try{await serveStoredOriginal(req,res,id)}catch(error){
+      console.error('Original PDF storage read failed',error instanceof Error?error.name:'Unknown');
+      if(res.headersSent)res.destroy();else res.sendStatus(503);
     }
-    if (isS3Configured()) {
-      try {
-        const signedUrl = await getObjectSignedUrl({
-          key: `documents/${id}.pdf`,
-          expiresIn: 3600,
-          responseContentType: 'application/pdf',
-          responseContentDisposition: 'inline',
-        });
-        if (signedUrl) return res.redirect(302, signedUrl);
-      } catch (err) {
-        console.warn('S3 PDF signed URL error:', err);
-      }
-    }
-    return res.status(404).json({error:'Original PDF is not stored.'});
   });
 
   app.post(['/api/documents/:id/summary','/api/documents/:id/quiz'], async (req,res) => {
@@ -1933,6 +1930,7 @@ export async function startServer() {
     owner: UserProfile;
     buffer: Buffer;
     sourceFilePath?: string;
+    restoreDocumentId?: string;
     onPage?: (page:number,total:number)=>void;
     fileName: string;
     mimeType: string;
@@ -1985,17 +1983,19 @@ export async function startServer() {
       await fs.promises.mkdir(UPLOADS_DIR,{recursive:true});
       if(params.sourceFilePath)await fs.promises.copyFile(params.sourceFilePath,localPath);
       else await fs.promises.writeFile(localPath,params.buffer);
-      await putObjectAsset({key:'documents/'+id+'.pdf',localPath,body:fs.createReadStream(localPath),contentType:'application/pdf'});
+      await saveOriginalPdf(id,localPath);
     }
-    const duplicate = state.documents.find(
-      (d) => d.contentHash === sha256 && (d.ownerId===params.owner.id || (d.subjectId===params.subjectId && canAccessDocument(params.owner,d)))
-    );
-    if (duplicate && !fs.existsSync(path.join(UPLOADS_DIR,duplicate.id+'.pdf'))){
-      await storeOriginal(duplicate.id);
-      duplicate.hasPdfFile=true;
+    const restore=params.restoreDocumentId && state.documents.find(d=>d.id===params.restoreDocumentId);
+    if(params.restoreDocumentId){
+      if(params.owner.role!=='admin' || !restore)return {status:400,payload:{error:'Invalid original PDF restoration target.'}};
+      if(restore.contentHash?.toLowerCase()!==sha256)return {status:409,payload:{error:'This file does not match the indexed original PDF.'}};
+      await storeOriginal(restore.id);
+      restore.hasPdfFile=true;
       persistState();
-      return {status:201,payload:{document:duplicate,chunkCount:duplicate.chunkCount}};
+      await flushNeonWrites();
+      return {status:201,payload:{document:restore,chunkCount:restore.chunkCount}};
     }
+    const duplicate=state.documents.find(d=>d.ownerId===params.owner.id && d.contentHash===sha256);
     if (duplicate) {
       return {
         status: 409,
@@ -2135,6 +2135,7 @@ export async function startServer() {
     );
     logMem(`persist_start chunks=${chunks.length}`);
     persistState();
+    await flushNeonWrites();
     logMem('persist_queued');
 
     // Automatically OCR any remaining scanned pages in the background right after upload,
@@ -2187,6 +2188,10 @@ export async function startServer() {
       });
     }
 
+    const restoreDocumentId=typeof body.restoreDocumentId==='string'?body.restoreDocumentId:undefined;
+    if(restoreDocumentId && owner.role!=='admin')return res.sendStatus(403);
+    if(restoreDocumentId && !state.documents.some(doc=>doc.id===restoreDocumentId && doc.contentHash))
+      return res.status(409).json({error:'The indexed textbook needs a recorded hash before its original can be restored.'});
     if(!state.subjects.some(subject=>subject.id===body.subjectId))return res.status(400).json({error:'Choose a valid textbook subject.'});
     const fileName = String(body.fileName || '');
     const mimeType = String(body.mimeType || 'application/pdf');
@@ -2218,6 +2223,7 @@ export async function startServer() {
       fs.writeFileSync(filePath, Buffer.alloc(0));
 
       pendingPdfUploads.set(uploadId, {
+        restoreDocumentId,
         uploadId,
         filePath,
         ownerId: owner.id,
@@ -2339,6 +2345,7 @@ export async function startServer() {
         onPage:(page,total)=>Object.assign(job,{page,total}),
         buffer,
         sourceFilePath: session.filePath,
+        restoreDocumentId: session.restoreDocumentId,
         fileName: session.fileName,
         mimeType: session.mimeType,
         fileSize: session.receivedBytes,

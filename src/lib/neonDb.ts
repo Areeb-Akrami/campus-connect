@@ -91,6 +91,14 @@ export async function initNeonSchema(): Promise<boolean> {
   const client = await p.connect();
   try {
     await client.query(`
+      CREATE TABLE IF NOT EXISTS cc_original_pdfs (
+        id TEXT PRIMARY KEY, size_bytes INTEGER NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS cc_original_pdf_parts (
+        id TEXT REFERENCES cc_original_pdfs(id) ON DELETE CASCADE,
+        part INTEGER NOT NULL, bytes BYTEA NOT NULL, PRIMARY KEY(id,part)
+      );
+
       CREATE TABLE IF NOT EXISTS campus_snapshot (
         id INTEGER PRIMARY KEY,
         body JSONB NOT NULL,

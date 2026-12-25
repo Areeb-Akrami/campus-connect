@@ -104,6 +104,7 @@ export async function uploadPdfTextbookChunked(params: {
   ownerId: string;
   title?: string;
   author?: string;
+  restoreDocumentId?: string;
   subjectId: string;
   category?: AcademicDocument['category'];
   printedPageOffset?: number;
@@ -141,6 +142,7 @@ export async function uploadPdfTextbookChunked(params: {
       fileSize: params.file.size,
       headerBase64,
       title: resolvedTitle,
+      restoreDocumentId: params.restoreDocumentId,
       author: (params.author || '').trim(),
       subjectId: params.subjectId,
       category: params.category || 'textbook',

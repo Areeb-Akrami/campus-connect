@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState, type ReactNode } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import * as pdfjsLib from 'pdfjs-dist';
 import pdfWorkerUrl from 'pdfjs-dist/build/pdf.worker.min.mjs?url';
 import type { AcademicDocument, PdfHighlight } from '../types/campus';
@@ -55,9 +55,9 @@ function selection(a:number[],b:number[]): Box {
   return [Math.min(a[0],b[0]),Math.min(a[1],b[1]),Math.max(a[0],b[0]),Math.max(a[1],b[1])];
 }
 
-export function TextbookCanvas({ doc, page, jump, children, highlight, dismiss, onSnip }: {
+export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: {
   highlight: PdfHighlight | null; dismiss: () => void; onSnip?: (file:File,box:Box)=>void;
-  doc: AcademicDocument; page: number; jump: (n: number) => void; children: ReactNode;
+  doc: AcademicDocument; page: number; jump: (n: number) => void;
 }) {
   const host = useRef<HTMLDivElement>(null);
   const surface = useRef<HTMLDivElement>(null);
@@ -98,20 +98,37 @@ export function TextbookCanvas({ doc, page, jump, children, highlight, dismiss, 
   const total = pdf?.numPages || doc.totalPdfPages;
   const indexed = doc.pages.find(p => p.pdfPage === page);
   const label = indexed?.printedLabel ?? indexed?.printedPage;
-  const matches = query.trim() ? doc.pages.filter(p =>
-    [p.section, p.chapter, ...p.passages.flatMap(x => [x.heading, x.text, x.diagramCaption, x.tableRows?.flat().join(' ')])]
-      .join(' ').toLowerCase().includes(query.trim().toLowerCase())) : [];
+  const [matches,setMatches]=useState<number[]>([]);
+  const [searching,setSearching]=useState(false);
+  const [searchError,setSearchError]=useState('');
+  const [searchQuery,setSearchQuery]=useState('');
+  useEffect(()=>{
+    let cancelled=false;
+    setMatches([]);
+    setSearchError('');
+    if(!pdf || !searchQuery){setSearching(false);return}
+    setSearching(true);
+    void (async()=>{
+      try{
+        for(let n=1;n<=pdf.numPages && !cancelled;n++){
+          const p=await pdf.getPage(n);
+          const text=(await p.getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');
+          if(!cancelled && text.toLowerCase().includes(searchQuery.toLowerCase()))setMatches(old=>[...old,n]);
+        }
+      }catch{if(!cancelled)setSearchError('Search stopped before all pages were checked.')}
+      finally{if(!cancelled)setSearching(false)}
+    })();
+    return ()=>{cancelled=true};
+  },[pdf,searchQuery]);
   useEffect(() => {
     setPdf(undefined);
     setError('');
-    if (doc.hasPdfFile === false) {
-      setMissing(true);
-      return;
-    }
     setMissing(false);
     let disposed = false;
     const task = pdfjsLib.getDocument({
       url: '/api/documents/' + encodeURIComponent(doc.id) + '/pdf',
+      cMapUrl:"/api/pdf-viewer-assets/cmaps/",cMapPacked:true,standardFontDataUrl:"/api/pdf-viewer-assets/standard_fonts/",
+      wasmUrl:"/api/pdf-viewer-assets/wasm/",iccUrl:"/api/pdf-viewer-assets/iccs/",
       disableAutoFetch: true, disableStream: true, rangeChunkSize: 131072,
     });
     task.promise.then(file => { if (!disposed) setPdf(file); }).catch(e => {
@@ -177,45 +194,52 @@ export function TextbookCanvas({ doc, page, jump, children, highlight, dismiss, 
   const go = (n: number) => {
     if (Number.isInteger(n) && n >= 1 && n <= total) jump(n);
   };
-  const step = (by: number) => missing
-    ? doc.pages.filter(p => (p.pdfPage - page) * by > 0).at(by > 0 ? 0 : -1)?.pdfPage
-    : page + by;
+  const step = (by:number) => page+by;
+  const thumbStart=Math.min(Math.max(1,page-4),Math.max(1,total-8));
+  const thumbPages=Array.from({length:Math.min(total,9)},(_,i)=>thumbStart+i);
   return <>
     <div className="flex flex-wrap items-center gap-2 border-b border-stone-300/40 p-2 text-xs [&_button]:rounded-md [&_button]:border [&_button]:border-stone-400/40 [&_button]:px-2 [&_button]:py-1.5 [&_button:disabled]:opacity-40">
       <button aria-pressed={outline} onClick={() => setOutline(!outline)}>Pages</button>
       {onSnip && !missing && <button disabled={rendered!==page} aria-pressed={snip}
         className="aria-pressed:bg-emerald-700 aria-pressed:text-white" onClick={()=>snip ? cancel() : setSnip(true)}>
         {snip ? 'Cancel snip (Esc)' : 'Snip Region'}</button>}
-      <button aria-label="Previous page" disabled={!step(-1)} onClick={() => go(step(-1)!)}>←</button>
+      <button aria-label="Previous page" disabled={page<=1} onClick={() => go(step(-1)!)}>←</button>
       <label>PDF p. <input key={page} type="number" min={1} max={total} defaultValue={page}
         className="w-16 rounded border border-stone-400/50 p-1" aria-label="PDF page"
         onKeyDown={e => { if (e.key === 'Enter') e.currentTarget.blur(); }}
         onBlur={e => { go(e.target.valueAsNumber); e.target.value = String(page); }} /> / {total}</label>
-      <button aria-label="Next page" disabled={!step(1) || step(1)! > total} onClick={() => go(step(1)!)}>→</button>
-      {label != null && <span>Printed p.{label}</span>}
+      <button aria-label="Next page" disabled={page>=total} onClick={() => go(step(1)!)}>→</button>
+      <label>Printed p. <input key={`${page}-printed`} aria-label="Printed page" className="w-14 rounded border border-stone-400/50 p-1"
+        defaultValue={label ?? ''} onKeyDown={e=>{if(e.key==='Enter')e.currentTarget.blur()}}
+        onBlur={e=>{const value=e.target.value.trim().toLowerCase();const exact=doc.pages.find(p=>String(p.printedLabel??p.printedPage).toLowerCase()===value);
+          if(value && exact)go(exact.pdfPage);else if(/^\d+$/.test(value) && doc.printedPageOffset!=null)go(Number(value)+doc.printedPageOffset);
+          e.target.value=String(label??'');}}/></label>
       <button aria-label="Zoom out" disabled={zoom <= 50} onClick={() => setZoom(zoom - 25)}>−</button>
       {zoom}%
       <button aria-label="Zoom in" disabled={zoom >= 400} onClick={() => setZoom(zoom + 25)}>+</button>
       {!missing && <button aria-pressed={fit} className="aria-pressed:bg-emerald-700 aria-pressed:text-white"
         onClick={() => { setFit(zoom === 100 ? !fit : true); setZoom(100); }}>Fit to width</button>}
-      <input type="search" className="min-w-32 flex-1 rounded border border-stone-400/40 p-1.5" placeholder="Find in textbook..."
-        aria-label="Find in textbook" value={query} onChange={e => setQuery(e.target.value)} />
+      <form className="flex min-w-0 flex-1 gap-1" onSubmit={e=>{e.preventDefault();setSearchQuery(query.trim())}}>
+        <input type="search" className="min-w-0 flex-1 rounded border border-stone-400/40 p-1.5" placeholder="Find in original PDF"
+          aria-label="Find in textbook" value={query} onChange={e=>{setQuery(e.target.value);if(!e.target.value)setSearchQuery('')}}/>
+        <button disabled={!pdf}>Find</button>
+      </form>
     </div>
-    {query.trim() && <div className="flex gap-2 overflow-x-auto p-2 text-xs shrink-0">
-      {matches.length ? matches.map(p => <button className="whitespace-nowrap underline" key={p.pdfPage}
-        onClick={() => go(p.pdfPage)}>PDF p.{p.pdfPage}</button>) : 'No indexed text matches.'}
+    {searchQuery && <div className="flex gap-2 overflow-x-auto p-2 text-xs shrink-0">
+      {searching && <span role="status">Searching PDF…</span>}
+      {searchError && <span role="status">{searchError}</span>}
+      {!searching && !searchError && !matches.length && 'No text matches in the original PDF.'}
+      {matches.map(n=><button className="whitespace-nowrap underline" key={n} onClick={()=>go(n)}>PDF p.{n}</button>)}
     </div>}
     <div className="flex min-h-0 flex-1">
-      {outline && <aside className="w-1/3 max-w-48 overflow-auto border-r border-stone-400/30 p-2 text-xs">
-        {doc.pages.map(p => <button key={p.pdfPage} aria-current={page === p.pdfPage}
-          className="mb-1 block w-full rounded p-2 text-left aria-[current=true]:bg-emerald-600/15 hover:underline"
-          onClick={() => go(p.pdfPage)}>PDF p.{p.pdfPage} · {p.section || p.chapter}
-          {p.passages.some(x => x.diagramCaption) && ' · Figure'}</button>)}
+      {outline && pdf && <aside aria-label="Page thumbnails" className="w-1/3 max-w-40 overflow-auto border-r border-stone-400/30 p-2 text-xs">
+        {thumbPages.map(n=><button key={n} aria-current={page===n} className="mb-2 block w-full rounded p-1 aria-[current=true]:bg-emerald-600/15"
+          onClick={()=>go(n)}><Thumbnail pdf={pdf} page={n}/>PDF p.{n}</button>)}
       </aside>}
       <div className="relative min-w-0 flex-1 bg-stone-400/10 flex flex-col">
         {error && <p role="alert" className="p-3 text-sm">{error}</p>}
         {!pdf && !missing && !error && <p className="p-3 text-sm">Opening original PDF…</p>}
-        {missing && <p className="p-2 text-xs">No original PDF is stored for this document. Showing indexed text only.</p>}
+        {missing && <p className="p-2 text-xs">The original PDF is unavailable. A campus administrator can restore the matching file. The tutor can still answer from the index.</p>}
         <div ref={host} className="min-h-0 flex-1 overflow-auto p-2" style={{ scrollbarGutter: 'stable' }}>
           {!missing && <div className="relative mx-auto w-fit">
             <div ref={surface}/>
@@ -232,9 +256,29 @@ export function TextbookCanvas({ doc, page, jump, children, highlight, dismiss, 
                 {highlight?.label} · PDF p.{page} ×</button>
             </div>}
           </div>}
-          {missing && <div style={{fontSize: zoom + '%'}}>{children}</div>}
+
         </div>
       </div>
     </div>
   </>;
+}
+
+
+function Thumbnail({pdf,page}:{pdf:pdfjsLib.PDFDocumentProxy;page:number}){
+  const ref=useRef<HTMLCanvasElement>(null);
+  useEffect(()=>{
+    let cancelled=false;
+    let task:pdfjsLib.RenderTask|undefined;
+    void pdf.getPage(page).then(p=>{
+      const canvas=ref.current;
+      if(cancelled || !canvas)return;
+      const viewport=p.getViewport({scale:96 / p.getViewport({scale:1}).width});
+      canvas.width=Math.ceil(viewport.width);
+      canvas.height=Math.ceil(viewport.height);
+      task=p.render({canvas,viewport});
+      return task.promise;
+    }).catch(()=>{});
+    return ()=>{cancelled=true;task?.cancel()};
+  },[pdf,page]);
+  return <canvas ref={ref} aria-hidden="true" className="mx-auto max-w-full bg-white"/>;
 }
