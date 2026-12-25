@@ -4,7 +4,7 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { GoogleGenAI } from '@google/genai';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { extractPdfPagesFromBufferViaPython, loadPdfJsLazy } from './pdfRuntime';
 import type {
   AcademicDocument,
   SubjectChatAnswerPayload,
@@ -903,6 +903,16 @@ async function extractPdfPagesRaw(
   maxPages = 1500,
   onProgress?: (processedPages: number, totalPages: number) => void
 ): Promise<{ totalPages: number; pages: Array<{ pdfPage: number; text: string }> }> {
+  try {
+    const pyOut = await extractPdfPagesFromBufferViaPython(buffer, maxPages, false);
+    const pages = pyOut.pages.map((p) => ({ pdfPage: p.pdfPage, text: p.text.trim() }));
+    if (onProgress && pages.length > 0) onProgress(pages.length, pages.length);
+    return { totalPages: pyOut.totalPages, pages };
+  } catch {
+    // Fall back to lazy pdfjs-dist only if PyMuPDF runtime is unavailable
+  }
+
+  const pdfjsLib = await loadPdfJsLazy();
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: true,
@@ -2200,6 +2210,7 @@ export function retrySubjectResourceProcessing(params: {
   resourceId: string;
   actorId: string;
   actorRole: UserRole;
+  deferExecution?: boolean;
 }):
   | { ok: true; resource: SubjectResourceSummaryItem }
   | { ok: false; status: number; error: string } {
@@ -2250,10 +2261,12 @@ export function retrySubjectResourceProcessing(params: {
     processingUpdatedAt: new Date().toISOString(),
   }));
 
-  void processSubjectResourceInBackground({
-    subjectCode: normalizedCode,
-    resourceId: target.id,
-  });
+  if (!params.deferExecution) {
+    void processSubjectResourceInBackground({
+      subjectCode: normalizedCode,
+      resourceId: target.id,
+    });
+  }
 
   return {
     ok: true,
@@ -2689,7 +2702,7 @@ export async function getSubjectChatbotInventory(
 
   const [dataset, schemeData] = await Promise.all([
     getSubjectDataset(normalizedCode),
-    loadIndexedSchemesForSubject(normalizedCode),
+    loadIndexedSchemesForSubject(normalizedCode, true),
   ]);
   const resources = loadSubjectUploadedResources(normalizedCode, campusDocuments, options);
   const officialTextbooks = resources.filter(
@@ -2776,6 +2789,7 @@ async function invokeChatbotLlmChain(params: {
   geminiModel?: string;
   maxTokens?: number;
   timeoutMs?: number;
+  imageBase64List?: string[];
 }): Promise<{ text: string; source: 'gemini' | 'ollama' | 'groq'; model: string } | null> {
   const timeoutMs = params.timeoutMs ?? 20000;
 
@@ -2784,12 +2798,17 @@ async function invokeChatbotLlmChain(params: {
     const geminiModels = Array.from(
       new Set([params.geminiModel || 'gemini-4-hydrogen', 'gemini-3.1-flash-lite'])
     );
+    const parts: Array<{ text?: string; inlineData?: { mimeType: string; data: string } }> = [];
+    for (const b64 of (params.imageBase64List || []).slice(0, 2)) {
+      parts.push({ inlineData: { mimeType: 'image/png', data: b64 } });
+    }
+    parts.push({ text: `${params.systemPrompt}\n\n${params.userPrompt}` });
     for (const model of geminiModels) {
       try {
         const response = await Promise.race([
           params.geminiClient.models.generateContent({
             model,
-            contents: `${params.systemPrompt}\n\n${params.userPrompt}`,
+            contents: parts.length > 1 ? { parts } : `${params.systemPrompt}\n\n${params.userPrompt}`,
           }),
           new Promise<never>((_, reject) =>
             setTimeout(() => reject(new Error(`Gemini ${model} timeout`)), 9000)
@@ -3285,21 +3304,36 @@ export async function answerSubjectChatbotQuestion(params: {
       contextLines.push(`Source [${cit.index}] ${cit.title} (${cit.subtitle}): ${cit.excerpt}`);
     }
 
-    const prompt = `Using ONLY the grounded academic sources below, write 4 to 6 crisp, numbered VTU exam explanation points for a ${grounded.targetMarks}-mark answer.
+    const prompt = `Using ONLY the grounded academic sources below (and any attached original diagram image), write 4 to 6 crisp, numbered VTU exam explanation points for a ${grounded.targetMarks}-mark answer.
 Rules:
-- Stay strictly within the provided textbook/notes excerpts.
+- Stay strictly within the provided textbook/notes excerpts and attached diagram image.
+- For sequence/timeline/handshake diagrams (e.g., TCP 3-way handshake, Stop-and-Wait, GBN), NEVER reverse sender/receiver direction or sequence/ack numbers from scrambled flat PDF text — verify every arrow direction, seq, ack, and rwnd directly against the attached image (and verify ack = peer_seq + 1 for SYN/SYN+ACK).
+- If the student asked in Hindi or Hinglish, reply in that same language while keeping technical terms, exact numbers, and citations accurate.
 - Do not fabricate citations, page numbers, marking schemes, or diagrams.
 - Return plain lines starting with "- **Heading**: explanation".
 
 ${contextLines.join('\n')}`;
 
+    const imageBase64List: string[] = [];
+    if (params.userScreenshotBase64) imageBase64List.push(params.userScreenshotBase64);
+    for (const diag of (grounded.diagrams || []).slice(0, 2)) {
+      const m = diag.imageUrl?.match(/\/chatbot-assets\/([a-f0-9]+)\/([a-zA-Z0-9._-]+)$/);
+      if (m) {
+        const resolved = resolveChatbotAssetFile(m[1], m[2]);
+        if (resolved.ok) {
+          try { imageBase64List.push(fs.readFileSync(resolved.filePath).toString('base64')); } catch { /* ignore */ }
+        }
+      }
+    }
+
     const llmResult = await invokeChatbotLlmChain({
-      systemPrompt: 'You are CampusConnect Subject AI Chatbot for VTU exam preparation.',
+      systemPrompt: 'You are CampusConnect Subject AI Chatbot for VTU exam preparation. Verify every number and arrow direction from supplied images and excerpts.',
       userPrompt: prompt,
       geminiClient: params.geminiClient,
       geminiModel: params.geminiModel,
       maxTokens: 1400,
       timeoutMs: 12000,
+      imageBase64List,
     });
 
     if (llmResult?.text) {

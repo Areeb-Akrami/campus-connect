@@ -101,7 +101,7 @@ export function useTutorVoice(scope: string, setQuestion: React.Dispatch<React.S
     } catch { releaseLesson(); }
   }
   const synthesis = useRef<AbortController | null>(null);
-  const supported = browserSpeech || local || kokoro;
+  const supported = browserSpeech || local || kokoro || canGnani;
 
   useEffect(() => {
     if (!window.isSecureContext) return;
@@ -234,7 +234,16 @@ export function useTutorVoice(scope: string, setQuestion: React.Dispatch<React.S
       });
       if (response.status === 503) message = 'Gnani needs a server key. Free playback is available.';
       if (response.status === 429) message = 'Gnani usage limit reached. Use free playback.';
-      if (!response.ok) throw new Error();
+      if (!response.ok) {
+        try {
+          const errData = await response.json() as { error?: string };
+          if (errData?.error) message = errData.error;
+        } catch {
+          if (response.status === 403) message = 'Session expired. Refresh and sign in again to play Gnani audio.';
+          else if (response.status === 409) message = 'Audio is already generating. Wait a second and tap Replay.';
+        }
+        throw new Error(message);
+      }
       const bytes = await response.arrayBuffer();
       controller.signal.throwIfAborted();
       if (client) {

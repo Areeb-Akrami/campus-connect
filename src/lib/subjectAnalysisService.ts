@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { GoogleGenAI, Type } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { extractPdfPagesFromBufferViaPython, loadPdfJsLazy } from './pdfRuntime';
 import type {
   ExtractedExamQuestion,
   SubjectAnalysisDataset,
@@ -179,6 +179,25 @@ async function extractStructuredPdfText(
     if (cached) return cached;
   }
 
+  const maxPages = options?.maxPages ?? 12;
+  try {
+    const pyOut = await extractPdfPagesFromBufferViaPython(buffer, maxPages, false);
+    const rawText = pyOut.pages.map((p) => p.text.trim()).filter(Boolean).join('\n').trim();
+    const cleanedLen = cleanVtuPdfText(rawText).replace(/\s+/g, '').length;
+    const extraction: CachedPdfExtraction = {
+      sha256,
+      pageCount: pyOut.totalPages,
+      extractedAt: new Date().toISOString(),
+      rawText,
+      isScanned: cleanedLen < 80,
+    };
+    saveCachedExtraction(extraction);
+    return extraction;
+  } catch {
+    // Fall back to lazy pdfjs-dist only if PyMuPDF runtime is unavailable
+  }
+
+  const pdfjsLib = await loadPdfJsLazy();
   const loadingTask = pdfjsLib.getDocument({
     data: new Uint8Array(buffer),
     useSystemFonts: true,
@@ -502,10 +521,27 @@ export async function getSubjectDataset(rawCode: string): Promise<SubjectAnalysi
   const papers = buildLivePaperInventory(normalizedCode, pyqs, studentUploads, prevPapersById);
   const matchedSchemes = buildLiveSchemeInventory(schemes, prevSchemesById);
 
+  const analyzedCount = papers.filter((p) => p.processingStatus === 'analyzed').length;
+  const mismatchCount = papers.filter((p) => p.processingStatus === 'subject_mismatch').length;
+  const scannedCount = papers.filter((p) => p.processingStatus === 'scanned_unreadable').length;
+  const failedOtherCount = papers.filter(
+    (p) => p.processingStatus === 'download_failed' || p.processingStatus === 'extraction_failed'
+  ).length;
+  const excludedParts: string[] = [];
+  if (mismatchCount > 0) excludedParts.push(`${mismatchCount} wrong-subject`);
+  if (scannedCount > 0) excludedParts.push(`${scannedCount} scanned/unreadable`);
+  if (failedOtherCount > 0) excludedParts.push(`${failedOtherCount} failed`);
+  const honestStage =
+    persisted && persisted.currentVersion > 0
+      ? excludedParts.length > 0
+        ? `Partial analysis V${persisted.currentVersion}: ${analyzedCount}/${papers.length} analyzed (${excludedParts.join(', ')})`
+        : `Analysis V${persisted.currentVersion} complete (${analyzedCount}/${papers.length} analyzed)`
+      : 'Ready to analyze';
+
   const liveProgress: SubjectAnalysisProgress = activeAnalysisProgress.get(normalizedCode) || {
     inProgress: false,
-    stage: persisted && persisted.currentVersion > 0 ? 'Analysis complete' : 'Ready to analyze',
-    processedPapers: papers.filter((p) => p.processingStatus === 'analyzed').length,
+    stage: honestStage,
+    processedPapers: analyzedCount,
     totalPapers: papers.length,
   };
 
@@ -783,6 +819,16 @@ export async function analyzeSubjectCollection(
       changesSummary,
     };
 
+    const mismatchCount = papers.filter((p) => p.processingStatus === 'subject_mismatch').length;
+    const scannedCount = papers.filter((p) => p.processingStatus === 'scanned_unreadable').length;
+    const failedOtherCount = papers.filter(
+      (p) => p.processingStatus === 'download_failed' || p.processingStatus === 'extraction_failed'
+    ).length;
+    const excludedParts: string[] = [];
+    if (mismatchCount > 0) excludedParts.push(`${mismatchCount} wrong-subject`);
+    if (scannedCount > 0) excludedParts.push(`${scannedCount} scanned/unreadable`);
+    if (failedOtherCount > 0) excludedParts.push(`${failedOtherCount} failed`);
+
     const dataset: SubjectAnalysisDataset = {
       subjectCode: papers[0]?.subjectCode || matchedSchemes[0]?.subjectCode || normalizedCode,
       normalizedCode,
@@ -795,8 +841,11 @@ export async function analyzeSubjectCollection(
       status: failedPapers.length > 0 && analyzedPapers.length > 0 ? 'partial' : 'ready',
       progress: {
         inProgress: false,
-        stage: `Analysis V${nextVersion} complete`,
-        processedPapers: papers.length,
+        stage:
+          excludedParts.length > 0
+            ? `Partial analysis V${nextVersion}: ${analyzedPapers.length}/${papers.length} analyzed (${excludedParts.join(', ')})`
+            : `Analysis V${nextVersion} complete (${analyzedPapers.length}/${papers.length} analyzed)`,
+        processedPapers: analyzedPapers.length,
         totalPapers: papers.length,
       },
       papers,

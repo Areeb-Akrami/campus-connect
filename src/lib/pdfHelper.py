@@ -161,13 +161,59 @@ def crop_captioned_figure(pdf_path, page_num, number, output):
         pix.save(output)
         print(json.dumps({"width":pix.width, "height":pix.height}))
 
+def extract_pages_batch(pdf_path: str, start_page: int, end_page: int, include_graphics: bool = True):
+    """Extract text and lightweight graphic signals for a bounded page range [start_page, end_page] (1-indexed)."""
+    doc = pymupdf.open(pdf_path)
+    try:
+        total = len(doc)
+        lo = max(1, start_page)
+        hi = min(total, end_page)
+        out_pages = []
+        for pno in range(lo, hi + 1):
+            page = doc.load_page(pno - 1)
+            blocks = [b for b in (page.get_text("blocks") or []) if len(b) >= 7 and b[6] == 0 and str(b[4]).strip()]
+            blocks.sort(key=lambda b: (round(float(b[1]), 1), round(float(b[0]), 1)))
+            text = "\n\n".join(str(b[4]).strip() for b in blocks) if blocks else (page.get_text("text") or "")
+            image_count = 0
+            vector_count = 0
+            if include_graphics:
+                try:
+                    image_count = len(page.get_images(full=False))
+                except Exception:
+                    image_count = 0
+                try:
+                    vector_count = len(page.get_drawings())
+                except Exception:
+                    vector_count = 0
+            out_pages.append({
+                "pdfPage": pno,
+                "text": text,
+                "imageCount": image_count,
+                "vectorPathCount": vector_count,
+            })
+        print(json.dumps({"totalPages": total, "pages": out_pages}, ensure_ascii=False))
+    finally:
+        doc.close()
+
+def get_pdf_info(pdf_path: str):
+    doc = pymupdf.open(pdf_path)
+    try:
+        print(json.dumps({"totalPages": len(doc), "isEncrypted": bool(doc.is_encrypted)}))
+    finally:
+        doc.close()
+
 def main():
     if len(sys.argv) < 2:
-        print("Usage: pdfHelper.py <render|crop|crop_rect|dims|brightness|trim> ...")
+        print("Usage: pdfHelper.py <render|crop|crop_rect|dims|brightness|trim|figure|info|extract_batch> ...")
         sys.exit(1)
         
     cmd = sys.argv[1]
-    if cmd == "figure":
+    if cmd == "info":
+        get_pdf_info(sys.argv[2])
+    elif cmd == "extract_batch":
+        inc_g = (sys.argv[5] != "0") if len(sys.argv) > 5 else True
+        extract_pages_batch(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]), inc_g)
+    elif cmd == "figure":
         crop_captioned_figure(sys.argv[2], int(sys.argv[3]), sys.argv[4], sys.argv[5])
     elif cmd == "dims":
         get_dimensions(sys.argv[2])

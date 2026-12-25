@@ -340,11 +340,10 @@ export function ensureLocalVectorIndex(params: {
       };
       const existing = raw.records || [];
       if (existing.length === params.chunks.length) {
-        if (localVectorCache.size > 6) {
-          const oldest = localVectorCache.keys().next().value;
-          if (oldest) localVectorCache.delete(oldest);
+        if (stat.size <= 8 * 1024 * 1024) {
+          localVectorCache.clear();
+          localVectorCache.set(params.documentId, { sig, records: existing });
         }
-        localVectorCache.set(params.documentId, { sig, records: existing });
         return { built: false, count: existing.length };
       }
     }
@@ -372,14 +371,16 @@ export function ensureLocalVectorIndex(params: {
       'utf-8'
     );
     const stat = fs.statSync(vecPath);
-    if (localVectorCache.size > 6) {
-      const oldest = localVectorCache.keys().next().value;
-      if (oldest) localVectorCache.delete(oldest);
+    // Keep at most 1 small vector file (<= 8 MB) cached in RAM to stay comfortably under 500 MB RSS
+    if (stat.size <= 8 * 1024 * 1024) {
+      localVectorCache.clear();
+      localVectorCache.set(params.documentId, {
+        sig: `${stat.mtimeMs}:${stat.size}`,
+        records,
+      });
+    } else {
+      localVectorCache.clear();
     }
-    localVectorCache.set(params.documentId, {
-      sig: `${stat.mtimeMs}:${stat.size}`,
-      records,
-    });
     return { built: true, count: records.length };
   } catch (err) {
     console.warn('Local vector cache ensure warning:', err);
@@ -544,11 +545,10 @@ export async function searchDocumentVectors(params: {
         records?: LocalVectorRecord[];
       };
       records = raw.records || [];
-      if (localVectorCache.size > 6) {
-        const oldest = localVectorCache.keys().next().value;
-        if (oldest) localVectorCache.delete(oldest);
+      if (stat.size <= 8 * 1024 * 1024) {
+        localVectorCache.clear();
+        localVectorCache.set(params.documentId, { sig, records });
       }
-      localVectorCache.set(params.documentId, { sig, records });
     }
     return records
       .map((rec) => ({

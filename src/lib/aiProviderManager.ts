@@ -386,6 +386,7 @@ export async function generateUnifiedAnswer(
     ]),
     tutoring || params.paperSelection ? '' : '3. Ground explanations strictly in verified evidence. Never hallucinate page numbers or claim unavailable diagrams.',
     'Cite textbook claims only using the exact numeric pdf_page attribute of a supplied document_evidence chunk (e.g. `[PDF p.15]` — never write a literal `X`). Do not cite textbook pages without a matching chunk. Cite supplied web sources separately as [Web: Title].',
+    'ACCURACY & LANGUAGE RULES: For sequence/timeline/handshake diagrams (e.g., TCP three-way handshaking, Stop-and-Wait, Go-Back-N), NEVER swap client/server or sender/receiver values due to flattened PDF text — verify every arrow direction, seq, ack, and rwnd directly against the attached diagram image and neighboring prose (e.g., SYN+ACK carries ack = client_seq + 1, final ACK carries seq = client_seq + 1 and ack = server_seq + 1). Copy exact numbers verbatim from the verified diagram/source. If the student writes in Hindi or Hinglish, answer in that same language while preserving exact technical terms, numbers, and [PDF p.N] citations.',
   ].join('\n');
 
   const userPrompt = [

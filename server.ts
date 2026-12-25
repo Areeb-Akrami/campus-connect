@@ -85,6 +85,19 @@ import {
   isS3Configured,
   putObjectAsset,
 } from './src/lib/objectStorage.ts';
+import { getMemorySnapshot, isLowMemoryEnvironment } from './src/lib/memoryGuard.ts';
+import {
+  enqueueDurableJob,
+  getJob,
+  getQueueStats,
+  hydrateJobsFromNeon,
+  listJobs,
+  registerJobHandler,
+  resumePendingJobs,
+  toPublicJobView,
+} from './src/lib/jobQueue.ts';
+import { repairMiscroppedFigures } from './src/lib/figureRepair.ts';
+import { extractPdfBatchViaPython, getPdfInfoViaPython } from './src/lib/pdfRuntime.ts';
 import {
   attachExtractedFiguresToPages,
   extractFiguresForDocumentPages,
@@ -263,7 +276,15 @@ function pruneStalePendingUploads(): void {
 }
 
 const pdfUpload = multer({
-  storage: multer.memoryStorage(),
+  storage: multer.diskStorage({
+    destination: (_req, _file, cb) => {
+      fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+      cb(null, TMP_UPLOADS_DIR);
+    },
+    filename: (_req, _file, cb) => {
+      cb(null, `pdf-direct-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.pdf`);
+    },
+  }),
   limits: {
     fileSize: MAX_PDF_SIZE_BYTES,
     files: 1,
@@ -1616,11 +1637,64 @@ export async function startServer() {
   // --- Serve Extracted Original Textbook Figure Images & Rendered Page Previews ---
   // Express sendFile supports HEAD, byte ranges, If-Range and 416 responses.
   app.get('/api/db/health', async (_req, res) => {
+    if (accounts && res.locals.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
     const [neon, storage] = await Promise.all([
       checkNeonHealth(),
       Promise.resolve(getObjectStorageStatus()),
     ]);
-    res.json({ neon, sync: getNeonSyncStatus(), storage });
+    res.json({ neon, sync: getNeonSyncStatus(), storage, memory: getMemorySnapshot(), queue: getQueueStats() });
+  });
+
+  app.get('/api/metrics/memory', (_req, res) => {
+    if (accounts && res.locals.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
+    res.json({ memory: getMemorySnapshot(), queue: getQueueStats() });
+  });
+
+  app.get('/api/jobs', (req, res) => {
+    if (accounts && !res.locals.user) {
+      return res.status(401).json({ error: 'Sign in to continue.' });
+    }
+    const kind = typeof req.query.kind === 'string' ? req.query.kind : undefined;
+    const targetId = typeof req.query.targetId === 'string' ? req.query.targetId : undefined;
+    const isAdmin = !accounts || res.locals.user?.role === 'admin';
+    const ownerId = isAdmin ? undefined : res.locals.user?.id;
+    const rows = listJobs({ kind: kind as any, targetId, ownerId }).map(toPublicJobView);
+    res.json({ jobs: rows });
+  });
+
+  app.get('/api/jobs/:jobId', (req, res) => {
+    if (accounts && !res.locals.user) {
+      return res.status(401).json({ error: 'Sign in to continue.' });
+    }
+    const job = getJob(req.params.jobId);
+    if (!job) return res.status(404).json({ error: 'Job not found.' });
+    const isAdmin = !accounts || res.locals.user?.role === 'admin';
+    if (!isAdmin && job.ownerId && job.ownerId !== res.locals.user?.id) {
+      return res.status(403).json({ error: 'Access denied.' });
+    }
+    return res.json({ job: toPublicJobView(job) });
+  });
+
+  app.post('/api/admin/figures/repair', async (req, res) => {
+    if (accounts && res.locals.user?.role !== 'admin') {
+      return res.status(403).json({ error: 'Administrator access required.' });
+    }
+    const { docId, pdfPage, dryRun = false } = req.body || {};
+    const report = await repairMiscroppedFigures({
+      documents: state.documents,
+      uploadsDir: UPLOADS_DIR,
+      onlyDocId: typeof docId === 'string' && SAFE_ID_RE.test(docId) ? docId : undefined,
+      onlyPdfPage: Number.isInteger(Number(pdfPage)) && Number(pdfPage) >= 1 ? Number(pdfPage) : undefined,
+      dryRun: Boolean(dryRun),
+    });
+    if (!dryRun && report.repaired.length > 0) {
+      persistState();
+    }
+    return res.json(report);
   });
 
   app.get('/api/pdf-viewer-assets/:kind/:name',(req,res)=>{
@@ -2293,8 +2367,8 @@ export async function startServer() {
     }
   );
 
-  const jobs = new Map<string,{ownerId:string,page:number,total:number,result?:{status:number,payload:Record<string,unknown>}}>();
-  let indexingQueue:Promise<void> = Promise.resolve();
+  const jobs = new Map<string,{ownerId:string,jobId?:string,page:number,total:number,result?:{status:number,payload:Record<string,unknown>}}>();
+  const pendingUploadRunners = new Map<string,(checkpoint:(patch:Partial<{status:'queued'|'running'|'paused_memory'|'completed'|'failed',stage:string,processed:number,total:number,nextPage:number,error:string}>)=>void)=>Promise<void>>();
   app.post('/api/documents/upload/:uploadId/complete', async (req, res) => {
     const uploadId = String(req.params.uploadId || '');
     if(!/^upl-[0-9]+-[a-z0-9]+$/.test(uploadId))return res.sendStatus(400);
@@ -2304,13 +2378,13 @@ export async function startServer() {
       const saved=JSON.parse(await fs.promises.readFile(receipt,'utf8'));
       if(saved.ownerId!==req.body?.ownerId)return res.sendStatus(403);
       const document=state.documents.find(d=>d.id===saved.documentId);
-      if(document)return res.status(201).json({document,chunkCount:document.chunkCount});
+      if(document)return res.status(201).json({document,chunkCount:document.chunkCount,jobId:saved.jobId});
     }
     const existing = jobs.get(uploadId);
     if(existing){
       if(existing.ownerId !== req.body?.ownerId)return res.sendStatus(403);
       if(existing.result)return res.status(existing.result.status).json(existing.result.payload);
-      return res.status(202).json({page:existing.page,total:existing.total});
+      return res.status(202).json({jobId:existing.jobId,page:existing.page,total:existing.total});
     }
     const session:PendingPdfUpload|undefined = pendingPdfUploads.get(uploadId) ||
       (fs.existsSync(manifest)?JSON.parse(fs.readFileSync(manifest,'utf8')):undefined);
@@ -2333,6 +2407,9 @@ export async function startServer() {
     type Job = NonNullable<ReturnType<typeof jobs.get>>;
     const job:Job={ownerId:owner.id,page:0,total:0};
     const background=session.expectedSize>=8*1024*1024;
+    const runInQueue=background || isLowMemoryEnvironment();
+    let activeCheckpoint:((patch:Partial<{status:'queued'|'running'|'paused_memory'|'completed'|'failed',stage:string,processed:number,total:number,nextPage:number,error:string}>)=>void)|undefined;
+    let lastCheckpointPage=0;
     const run=async()=>{
     try {
       let buffer:Buffer;
@@ -2342,7 +2419,13 @@ export async function startServer() {
       }else buffer=await fs.promises.readFile(session.filePath);
       const result = await finalizePdfDocumentIngestion({
         owner,
-        onPage:(page,total)=>Object.assign(job,{page,total}),
+        onPage:(page,total)=>{
+          Object.assign(job,{page,total});
+          if(activeCheckpoint && (page===total || page-lastCheckpointPage>=20 || page===1)){
+            lastCheckpointPage=page;
+            activeCheckpoint({processed:page,total,nextPage:page+1,stage:`Indexed ${page}/${total} pages`});
+          }
+        },
         buffer,
         sourceFilePath: session.filePath,
         restoreDocumentId: session.restoreDocumentId,
@@ -2358,13 +2441,13 @@ export async function startServer() {
       });
 
       pendingPdfUploads.delete(uploadId);
-      if(background && result.status===201){
+      if(runInQueue && result.status===201){
         const document=result.payload.document as AcademicDocument;
-        fs.writeFileSync(receipt+'.tmp',JSON.stringify({ownerId:owner.id,documentId:document.id}));
+        fs.writeFileSync(receipt+'.tmp',JSON.stringify({ownerId:owner.id,documentId:document.id,jobId:job.jobId}));
         fs.renameSync(receipt+'.tmp',receipt);
         fs.rmSync(manifest,{force:true});
       }
-      if ((!background || result.status===201) && fs.existsSync(session.filePath)) {
+      if ((!runInQueue || result.status===201) && fs.existsSync(session.filePath)) {
         try {
           fs.unlinkSync(session.filePath);
         } catch {
@@ -2378,16 +2461,34 @@ export async function startServer() {
       return {status:err instanceof PdfPipelineError ? err.statusCode : 500,payload:{error:err instanceof Error ? err.message : 'PDF indexing failed.'}};
     }
     };
-    if(background){
+    if(runInQueue){
       fs.writeFileSync(manifest+'.tmp',JSON.stringify(session));
       fs.renameSync(manifest+'.tmp',manifest);
       jobs.set(uploadId,job);
       pendingPdfUploads.delete(uploadId);
-      indexingQueue=indexingQueue.then(async()=>{
-        job.result=await run();
+      pendingUploadRunners.set(uploadId, async (checkpoint)=>{
+        activeCheckpoint=checkpoint;
+        checkpoint({stage:`Extracting ${session.fileName}…`});
+        const out=await run();
+        job.result={...out, payload:{...out.payload, jobId: job.jobId}};
         setTimeout(()=>jobs.delete(uploadId),3600000).unref();
+        if(out.status>=400){
+          const msg=typeof out.payload?.error==='string'?out.payload.error:`Upload failed (HTTP ${out.status})`;
+          throw new Error(msg);
+        }
+        const doc=(out.payload as Record<string, unknown>)?.document as AcademicDocument|undefined;
+        const pages=doc?.totalPdfPages||job.total||0;
+        checkpoint({processed:pages,total:pages,nextPage:pages+1,stage:`Indexed ${pages} pages`});
       });
-      return res.status(202).json({page:0,total:0});
+      const durableJob = enqueueDurableJob({
+        kind: 'pdf_ingest',
+        targetId: uploadId,
+        ownerId: owner.id,
+        label: `Ingest ${session.fileName}`,
+        total: 0,
+      });
+      job.jobId=durableJob.jobId;
+      return res.status(202).json({jobId:durableJob.jobId,page:0,total:0});
     }
     const result=await run();
     return res.status(result.status).json(result.payload);
@@ -2427,21 +2528,28 @@ export async function startServer() {
           });
         }
 
-        const result = await finalizePdfDocumentIngestion({
-          owner,
-          buffer: file.buffer,
-          fileName: file.originalname,
-          mimeType: file.mimetype,
-          fileSize: file.size,
-          title: String(body.title || '').trim(),
-          author: String(body.author || '').trim(),
-          subjectId: String(body.subjectId || 'sub-cs501'),
-          category: parseDocumentCategory(body.category),
-          printedPageOffset: Math.max(0, Number(body.printedPageOffset) || 0),
-          sharedClassIds: parseSharedClassIds(body.sharedClassIds),
-        });
-
-        return res.status(result.status).json(result.payload);
+        try {
+          const buf = file.buffer ?? fs.readFileSync(file.path);
+          const result = await finalizePdfDocumentIngestion({
+            owner,
+            buffer: buf,
+            sourceFilePath: file.path || undefined,
+            fileName: file.originalname,
+            mimeType: file.mimetype,
+            fileSize: file.size,
+            title: String(body.title || '').trim(),
+            author: String(body.author || '').trim(),
+            subjectId: String(body.subjectId || 'sub-cs501'),
+            category: parseDocumentCategory(body.category),
+            printedPageOffset: Math.max(0, Number(body.printedPageOffset) || 0),
+            sharedClassIds: parseSharedClassIds(body.sharedClassIds),
+          });
+          return res.status(result.status).json(result.payload);
+        } finally {
+          if (file.path && fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+          }
+        }
       } catch (err: unknown) {
         if (err instanceof PdfPipelineError) {
           return res.status(err.statusCode).json({
@@ -3380,8 +3488,16 @@ export async function startServer() {
 
   // --- Unified Subject-Wise Exam Intelligence Engine Endpoints ---
   const studentPaperUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB cap for individual question paper PDF
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+        cb(null, TMP_UPLOADS_DIR);
+      },
+      filename: (_req, _file, cb) => {
+        cb(null, `pyq-up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}.pdf`);
+      },
+    }),
+    limits: { fileSize: 25 * 1024 * 1024 }, // 25 MB cap streamed to disk
   });
 
   app.get('/api/exam-intelligence/subjects', async (req, res) => {
@@ -3398,7 +3514,19 @@ export async function startServer() {
   app.get('/api/exam-intelligence/subject/:code', async (req, res) => {
     try {
       const dataset = await getSubjectDataset(req.params.code);
-      return res.json({ dataset });
+      const collectionSummary = {
+        total: dataset.papers.length,
+        analyzed: dataset.papers.filter((p) => p.processingStatus === 'analyzed').length,
+        subjectMismatch: dataset.papers.filter((p) => p.processingStatus === 'subject_mismatch').length,
+        scannedUnreadable: dataset.papers.filter((p) => p.processingStatus === 'scanned_unreadable').length,
+        failed: dataset.papers.filter(
+          (p) => p.processingStatus === 'download_failed' || p.processingStatus === 'extraction_failed'
+        ).length,
+        complete:
+          dataset.papers.length > 0 &&
+          dataset.papers.every((p) => p.processingStatus === 'analyzed'),
+      };
+      return res.json({ dataset, collectionSummary });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Unable to load subject analysis workspace.';
       return res.status(msg.includes('Invalid') ? 400 : 500).json({ error: msg });
@@ -3407,12 +3535,39 @@ export async function startServer() {
 
   app.post('/api/exam-intelligence/subject/:code/analyze', async (req, res) => {
     try {
-      const { forceReextract = false, triggerReason } = req.body || {};
+      const { forceReextract = false, triggerReason, async: runAsync = false } = req.body || {};
+      const buildSummary = (ds: Awaited<ReturnType<typeof getSubjectDataset>>) => ({
+        total: ds.papers.length,
+        analyzed: ds.papers.filter((p) => p.processingStatus === 'analyzed').length,
+        subjectMismatch: ds.papers.filter((p) => p.processingStatus === 'subject_mismatch').length,
+        scannedUnreadable: ds.papers.filter((p) => p.processingStatus === 'scanned_unreadable').length,
+        failed: ds.papers.filter(
+          (p) => p.processingStatus === 'download_failed' || p.processingStatus === 'extraction_failed'
+        ).length,
+        complete:
+          ds.papers.length > 0 && ds.papers.every((p) => p.processingStatus === 'analyzed'),
+      });
+      if (!forceReextract) {
+        const cached = await getSubjectDataset(req.params.code);
+        const hasPending = cached.papers.some((p) => p.processingStatus === 'pending');
+        if ((cached.status === 'ready' || cached.status === 'partial') && cached.currentVersion > 0 && !hasPending) {
+          return res.json({ dataset: cached, collectionSummary: buildSummary(cached), cached: true });
+        }
+      }
+      if (runAsync) {
+        const job = enqueueDurableJob({
+          kind: 'subject_analyze',
+          targetId: String(req.params.code).toUpperCase(),
+          ownerId: res.locals.user?.id,
+          label: typeof triggerReason === 'string' && triggerReason.trim() ? triggerReason.trim() : 'Subject analysis',
+        });
+        return res.status(202).json({ job: toPublicJobView(job) });
+      }
       const dataset = await analyzeSubjectCollection(req.params.code, {
         forceReextract: Boolean(forceReextract),
         triggerReason: typeof triggerReason === 'string' && triggerReason.trim() ? triggerReason.trim() : undefined,
       });
-      return res.json({ dataset });
+      return res.json({ dataset, collectionSummary: buildSummary(dataset), cached: false });
     } catch (err) {
       const msg = err instanceof Error ? err.message : 'Subject analysis failed.';
       return res.status(msg.includes('Invalid') ? 400 : 500).json({ error: msg });
@@ -3461,16 +3616,24 @@ export async function startServer() {
         }
 
         const parsedYear = body.year ? Number(body.year) : null;
-        const outcome = await uploadMissingSubjectPaper({
-          selectedSubjectCode: req.params.code,
-          fileBuffer: file.buffer,
-          originalFileName: file.originalname,
-          uploadedBy: actor.fullName,
-          examSessionHint: typeof body.examSession === 'string' ? body.examSession : undefined,
-          yearHint: Number.isFinite(parsedYear) ? parsedYear : null,
-          schemeHint: typeof body.scheme === 'string' ? body.scheme : undefined,
-          paperTypeLabelHint: typeof body.paperTypeLabel === 'string' ? body.paperTypeLabel : undefined,
-        });
+        let outcome;
+        try {
+          const buf = file.buffer ?? fs.readFileSync(file.path);
+          outcome = await uploadMissingSubjectPaper({
+            selectedSubjectCode: req.params.code,
+            fileBuffer: buf,
+            originalFileName: file.originalname,
+            uploadedBy: actor.fullName,
+            examSessionHint: typeof body.examSession === 'string' ? body.examSession : undefined,
+            yearHint: Number.isFinite(parsedYear) ? parsedYear : null,
+            schemeHint: typeof body.scheme === 'string' ? body.scheme : undefined,
+            paperTypeLabelHint: typeof body.paperTypeLabel === 'string' ? body.paperTypeLabel : undefined,
+          });
+        } finally {
+          if (file.path && fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+          }
+        }
 
         if (outcome.ok === false) {
           return res.status(outcome.status).json({
@@ -3587,8 +3750,17 @@ export async function startServer() {
 
   // --- Subject AI Chatbot: Automatic Resource Detection, Original Diagram Assets & Grounded Chat ---
   const subjectResourceUpload = multer({
-    storage: multer.memoryStorage(),
-    limits: { fileSize: 60 * 1024 * 1024 }, // 60 MB cap for textbooks & lecturer notes (PDF / PPTX)
+    storage: multer.diskStorage({
+      destination: (_req, _file, cb) => {
+        fs.mkdirSync(TMP_UPLOADS_DIR, { recursive: true });
+        cb(null, TMP_UPLOADS_DIR);
+      },
+      filename: (_req, file, cb) => {
+        const ext = path.extname(file.originalname || '').toLowerCase() === '.pptx' ? '.pptx' : '.pdf';
+        cb(null, `subres-up-${Date.now()}-${Math.random().toString(36).slice(2, 8)}${ext}`);
+      },
+    }),
+    limits: { fileSize: 60 * 1024 * 1024 }, // 60 MB cap streamed to disk (not held in RAM)
   });
 
   app.get('/api/exam-intelligence/chatbot-assets/:hash/:fileName', (req, res) => {
@@ -3612,7 +3784,7 @@ export async function startServer() {
 
   app.get('/api/exam-intelligence/subject/:code/resources', async (req, res) => {
     try {
-      const userId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+      const userId = res.locals.user?.id ?? (typeof req.query.userId === 'string' ? req.query.userId.trim() : '');
       const viewer = userId ? state.users.find((u) => u.id === userId) : undefined;
       const inventory = await getSubjectChatbotInventory(req.params.code, state.documents, {
         viewerId: viewer?.id,
@@ -3712,19 +3884,27 @@ export async function startServer() {
         const kind: SubjectResourceKind = rawKind === 'lecture_notes' ? 'lecture_notes' : 'textbook';
         const printedPageOffset = body.printedPageOffset ? Number(body.printedPageOffset) : 0;
 
-        const resource = await uploadSubjectAcademicResource({
-          subjectCode: req.params.code,
-          kind,
-          visibility: 'official',
-          ownerId: actor.id,
-          title: typeof body.title === 'string' ? body.title : undefined,
-          author: typeof body.author === 'string' ? body.author : undefined,
-          fileBuffer: file.buffer,
-          originalFileName: file.originalname,
-          uploadedBy: actor.fullName,
-          uploadedByRole: actor.role,
-          printedPageOffset: Number.isFinite(printedPageOffset) ? printedPageOffset : 0,
-        });
+        let resource;
+        try {
+          const fileBuffer = file.buffer ?? fs.readFileSync(file.path);
+          resource = await uploadSubjectAcademicResource({
+            subjectCode: req.params.code,
+            kind,
+            visibility: 'official',
+            ownerId: actor.id,
+            title: typeof body.title === 'string' ? body.title : undefined,
+            author: typeof body.author === 'string' ? body.author : undefined,
+            fileBuffer,
+            originalFileName: file.originalname,
+            uploadedBy: actor.fullName,
+            uploadedByRole: actor.role,
+            printedPageOffset: Number.isFinite(printedPageOffset) ? printedPageOffset : 0,
+          });
+        } finally {
+          if (file.path && fs.existsSync(file.path)) {
+            try { fs.unlinkSync(file.path); } catch { /* ignore */ }
+          }
+        }
 
         appendAudit(
           actor,
@@ -3764,7 +3944,7 @@ export async function startServer() {
     try {
       pruneStalePendingSubjectTextbookUploads();
       const body = req.body || {};
-      const actorId = String(body.actorId || body.userId || body.ownerId || '').trim();
+      const actorId = res.locals.user?.id ?? String(body.actorId || body.userId || body.ownerId || '').trim();
       const actor = state.users.find((u) => u.id === actorId);
       if (!actor || actor.status !== 'active') {
         return res.status(403).json({
@@ -3942,7 +4122,7 @@ export async function startServer() {
     }
 
     const body = req.body || {};
-    const actorId = String(body.actorId || body.userId || body.ownerId || '').trim();
+    const actorId = res.locals.user?.id ?? String(body.actorId || body.userId || body.ownerId || '').trim();
     const actor = state.users.find((u) => u.id === actorId);
     if (!actor || actor.status !== 'active' || actor.id !== session.ownerId) {
       return res.status(403).json({
@@ -3976,17 +4156,20 @@ export async function startServer() {
 
       cleanupPendingSubjectTextbookUpload(uploadId);
 
-      // Launch real background PDF text, table, original diagram, and embedding pipeline
-      void processSubjectResourceInBackground({
-        subjectCode: resource.subjectCode,
-        resourceId: resource.id,
-        printedPageOffset,
+      // Queue real single-concurrency resumable background extraction job
+      const job = enqueueDurableJob({
+        kind: 'subject_analyze',
+        targetId: `${resource.subjectCode}:res:${resource.id}`,
+        ownerId: actor.id,
+        label: `Index ${resource.title}`,
+        sha256: resource.sha256,
+        total: resource.pageCount || 0,
       });
 
       appendAudit(
         actor,
         session.replaceResourceId ? 'STUDENT_TEXTBOOK_REPLACED' : 'STUDENT_TEXTBOOK_UPLOADED',
-        `${resource.subjectCode} (private) · ${resource.title} (${formatFileSize(resource.fileSizeBytes)} — background indexing started)`
+        `${resource.subjectCode} (private) · ${resource.title} (${formatFileSize(resource.fileSizeBytes)} — queued job ${job.jobId})`
       );
       persistState();
 
@@ -3999,6 +4182,7 @@ export async function startServer() {
       return res.status(202).json({
         resource,
         inventory,
+        job: toPublicJobView(job),
         processingStatus: resource.processingStatus,
       });
     } catch (err) {
@@ -4017,7 +4201,7 @@ export async function startServer() {
   // Live Processing Status Polling for Student Personal Textbook
   app.get('/api/exam-intelligence/subject/:code/student-textbooks/:resourceId/status', async (req, res) => {
     try {
-      const userId = String(req.query.userId || req.query.actorId || '').trim();
+      const userId = res.locals.user?.id ?? String(req.query.userId || req.query.actorId || '').trim();
       const viewer = userId ? state.users.find((u) => u.id === userId) : undefined;
       const statusResult = getSubjectResourceStatus({
         subjectCode: req.params.code,
@@ -4055,7 +4239,7 @@ export async function startServer() {
   app.post('/api/exam-intelligence/subject/:code/student-textbooks/:resourceId/retry', async (req, res) => {
     try {
       const body = req.body || {};
-      const actorId = String(body.actorId || body.userId || req.query.actorId || '').trim();
+      const actorId = res.locals.user?.id ?? String(body.actorId || body.userId || req.query.actorId || '').trim();
       const actor = state.users.find((u) => u.id === actorId);
       if (!actor || actor.status !== 'active') {
         return res.status(403).json({
@@ -4069,10 +4253,19 @@ export async function startServer() {
         resourceId: req.params.resourceId,
         actorId: actor.id,
         actorRole: actor.role,
+        deferExecution: true,
       });
       if (retryResult.ok === false) {
         return res.status(retryResult.status).json({ error: retryResult.error });
       }
+
+      const queuedJob = enqueueDurableJob({
+        kind: 'subject_analyze',
+        targetId: `${req.params.code.toUpperCase()}:res:${retryResult.resource.id}`,
+        ownerId: actor.id,
+        label: `Retry index ${retryResult.resource.title}`,
+        total: retryResult.resource.pageCount || 0,
+      });
 
       const inventory = await getSubjectChatbotInventory(req.params.code, state.documents, {
         viewerId: actor.id,
@@ -4082,6 +4275,8 @@ export async function startServer() {
 
       return res.status(202).json({
         resource: retryResult.resource,
+        jobId: queuedJob.jobId,
+        job: toPublicJobView(queuedJob),
         inventory,
       });
     } catch (err) {
@@ -4161,11 +4356,15 @@ export async function startServer() {
 
         cleanupTemp();
 
-        void processSubjectResourceInBackground({
-          subjectCode: resource.subjectCode,
-          resourceId: resource.id,
-          printedPageOffset: resolvedOffset,
+        const queuedJob = enqueueDurableJob({
+          kind: 'subject_analyze',
+          targetId: `${resource.subjectCode}:res:${resource.id}`,
+          ownerId: actor.id,
+          label: `Index ${resource.title}`,
+          sha256: resource.sha256,
+          total: resource.pageCount || 0,
         });
+        console.log(`[JobQueue] Enqueued subject resource job ${queuedJob.jobId}`);
 
         appendAudit(
           actor,
@@ -4231,7 +4430,7 @@ export async function startServer() {
   });
 
   app.get('/api/exam-intelligence/subject/:code/resources/:resourceId/pdf', (req, res) => {
-    const userId = typeof req.query.userId === 'string' ? req.query.userId.trim() : '';
+    const userId = res.locals.user?.id ?? (typeof req.query.userId === 'string' ? req.query.userId.trim() : '');
     const viewer = userId ? state.users.find((u) => u.id === userId) : undefined;
     const result = getSubjectResourcePdfBinary(
       req.params.code,
@@ -4561,12 +4760,131 @@ export async function startServer() {
   }
 
   if(process.env.NODE_TEST_CONTEXT)return app;
+  // Hydrate durable queue checkpoints from Neon PostgreSQL and register all single-concurrency handlers BEFORE accepting traffic
+  if (!phoneDemo) {
+    await hydrateJobsFromNeon().catch(() => undefined);
+    registerJobHandler('pdf_ingest', async (job, checkpoint) => {
+      if (job.targetId.startsWith('upl-')) {
+        const runner = pendingUploadRunners.get(job.targetId);
+        if (runner) {
+          try {
+            await runner(checkpoint);
+          } finally {
+            pendingUploadRunners.delete(job.targetId);
+          }
+          return;
+        }
+        const receiptPath = path.join(TMP_UPLOADS_DIR, `${job.targetId}.done.json`);
+        if (fs.existsSync(receiptPath)) {
+          checkpoint({ stage: 'Already completed before restart' });
+          return;
+        }
+        checkpoint({
+          status: 'failed',
+          error: 'Upload session was interrupted before completion. Please re-upload the PDF.',
+          stage: 'Interrupted by restart',
+        });
+        return;
+      }
+      const doc = state.documents.find((d) => d.id === job.targetId);
+      const pdfPath = path.join(UPLOADS_DIR, `${job.targetId}.pdf`);
+      if (!doc || !fs.existsSync(pdfPath)) {
+        throw new Error(`Original PDF missing for document ${job.targetId}.`);
+      }
+      const info = await getPdfInfoViaPython(pdfPath);
+      if (info.isEncrypted) throw new Error('Password-protected PDF cannot be extracted.');
+      const totalPages = info.totalPages;
+      const batchSize = 20;
+      let nextPage = Math.max(1, job.nextPage || 1);
+      doc.totalPdfPages = totalPages;
+      if (!Array.isArray(doc.pages)) doc.pages = [];
+      const existingPages = new Map(doc.pages.map((p) => [p.pdfPage, p]));
+      checkpoint({ total: totalPages, processed: existingPages.size, stage: `Extracting pages (${existingPages.size}/${totalPages})…` });
+
+      while (nextPage <= totalPages) {
+        const memSnap = getMemorySnapshot();
+        if (memSnap.pressure === 'critical') {
+          checkpoint({
+            status: 'paused_memory',
+            nextPage,
+            processed: existingPages.size,
+            total: totalPages,
+            stage: `Paused at page ${nextPage}/${totalPages} (${memSnap.rssMB} MB RSS)`,
+          });
+          return;
+        }
+        const endPage = Math.min(totalPages, nextPage + batchSize - 1);
+        const batch = await extractPdfBatchViaPython(pdfPath, nextPage, endPage, true);
+        for (const item of batch.pages) {
+          const text = item.text.trim();
+          const printed = doc.printedPageOffset
+            ? Math.max(1, item.pdfPage - doc.printedPageOffset)
+            : item.pdfPage;
+          existingPages.set(item.pdfPage, {
+            pdfPage: item.pdfPage,
+            printedPage: printed,
+            printedLabel: String(printed),
+            chapter: `PDF Page ${item.pdfPage}`,
+            section: text.split('\n')[0]?.slice(0, 90) || `Page ${item.pdfPage}`,
+            pageType: text.replace(/\s+/g, '').length < 25 ? 'blank' : 'content',
+            ocrApplied: false,
+            passages: [
+              {
+                id: `pdf-p${item.pdfPage}-1`,
+                heading: `Page ${item.pdfPage}`,
+                contentType: 'prose',
+                text: text || 'No embedded text layer found on this page.',
+              },
+            ],
+          });
+        }
+        nextPage = endPage + 1;
+        doc.pages = Array.from(existingPages.values()).sort((a, b) => a.pdfPage - b.pdfPage);
+        doc.chunkCount = doc.pages.reduce((sum, p) => sum + p.passages.length, 0);
+        doc.ingestionJob = {
+          id: job.jobId,
+          documentId: doc.id,
+          status: nextPage > totalPages ? 'ready' : 'processing',
+          totalPages,
+          processedPages: doc.pages.length,
+          ocrPages: doc.ingestionJob?.ocrPages || 0,
+          failedPages: doc.ingestionJob?.failedPages || [],
+          updatedAt: new Date().toISOString(),
+        };
+        checkpoint({
+          nextPage,
+          processed: doc.pages.length,
+          total: totalPages,
+          stage: nextPage > totalPages ? `Indexed ${totalPages} pages` : `Indexed ${doc.pages.length}/${totalPages} pages`,
+        });
+        await new Promise<void>((resolve) => setImmediate(resolve));
+      }
+      persistState();
+    });
+    registerJobHandler('subject_analyze', async (job, checkpoint) => {
+      if (job.targetId.includes(':res:')) {
+        const [subjectCode, resourceId] = job.targetId.split(':res:');
+        checkpoint({ stage: `Indexing ${subjectCode} resource…` });
+        await processSubjectResourceInBackground({ subjectCode, resourceId });
+        checkpoint({ stage: `Indexed ${subjectCode} resource` });
+        return;
+      }
+      checkpoint({ stage: `Analyzing ${job.targetId}…` });
+      const dataset = await analyzeSubjectCollection(job.targetId, { triggerReason: job.label });
+      checkpoint({
+        processed: dataset.analytics.totalPapersAnalyzed,
+        total: dataset.papers.length,
+        stage: dataset.progress.stage,
+      });
+    });
+  }
   const host = process.env.NODE_ENV==='production' ? '0.0.0.0' : '127.0.0.1';
   const server = app.listen(PORT, host, () => {
     console.log(`CampusConnect server listening on ${host}:${PORT}`);
     if(phoneDemo)return;
     // Automatically keep VTU Circle / VTU Sync catalog updated if empty or >24h stale
     startAutoCatalogRefreshScheduler();
+    resumePendingJobs();
     // Resume background OCR and full diagram extraction for uploaded PDFs (skip eager diagram batch on low-memory/Render instances)
     const lowMemoryMode =
       process.env.LOW_MEMORY_MODE === '1' ||

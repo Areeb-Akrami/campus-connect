@@ -184,15 +184,44 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
     return () => document.removeEventListener('mousedown', onDocClick);
   }, []);
 
+  async function safeReadJson<T = Record<string, unknown>>(
+    res: Response,
+    actionLabel: string
+  ): Promise<{ ok: boolean; data: T | null; errorMessage?: string }> {
+    const raw = await res.text().catch(() => '');
+    if (!raw.trim()) {
+      return {
+        ok: false,
+        data: null,
+        errorMessage: res.ok
+          ? `${actionLabel} returned an empty response from the server.`
+          : `${actionLabel} failed (HTTP ${res.status || 'error'}). The server may be restarting or busy — please retry.`,
+      };
+    }
+    try {
+      const parsed = JSON.parse(raw) as T & { error?: string };
+      if (!res.ok) {
+        return { ok: false, data: parsed, errorMessage: parsed?.error || `${actionLabel} failed (HTTP ${res.status}).` };
+      }
+      return { ok: true, data: parsed };
+    } catch {
+      return {
+        ok: false,
+        data: null,
+        errorMessage: `${actionLabel} received an unexpected non-JSON response (HTTP ${res.status}).`,
+      };
+    }
+  }
+
   // Fetch available VTU subjects list
   const fetchSubjects = useCallback(async (search: string) => {
     try {
       const params = new URLSearchParams();
       if (search.trim()) params.set('search', search.trim());
       const res = await fetch(`/api/exam-intelligence/subjects?${params.toString()}`);
-      if (!res.ok) return;
-      const data = await res.json();
-      setSubjects(Array.isArray(data.subjects) ? data.subjects : []);
+      const parsed = await safeReadJson<{ subjects?: SubjectCatalogEntry[] }>(res, 'Subject catalog');
+      if (!parsed.ok || !parsed.data) return;
+      setSubjects(Array.isArray(parsed.data.subjects) ? parsed.data.subjects : []);
     } catch {
       // Keep existing list on transient error
     }
@@ -219,11 +248,14 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
             body: JSON.stringify({ triggerReason }),
           }
         );
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || `Failed to analyze ${code}.`);
+        const parsed = await safeReadJson<{ dataset?: SubjectAnalysisDataset; error?: string }>(
+          res,
+          `${code} analysis`
+        );
+        if (!parsed.ok || !parsed.data?.dataset) {
+          throw new Error(parsed.errorMessage || `Failed to analyze ${code}.`);
         }
-        const nextDataset = data.dataset as SubjectAnalysisDataset;
+        const nextDataset = parsed.data.dataset;
         setDataset(nextDataset);
         void fetchSubjects(subjectQuery);
         if (!silentToast) {
@@ -260,11 +292,14 @@ export const SubjectExamIntelligenceWorkspace: React.FC<
 
       try {
         const res = await fetch(`/api/exam-intelligence/subject/${encodeURIComponent(code)}`);
-        const data = await res.json();
-        if (!res.ok) {
-          throw new Error(data.error || `Could not load subject ${code}.`);
+        const parsed = await safeReadJson<{ dataset?: SubjectAnalysisDataset; error?: string }>(
+          res,
+          `Loading ${code}`
+        );
+        if (!parsed.ok || !parsed.data?.dataset) {
+          throw new Error(parsed.errorMessage || `Could not load subject ${code}.`);
         }
-        const loaded = data.dataset as SubjectAnalysisDataset;
+        const loaded = parsed.data.dataset;
         setDataset(loaded);
         setLoading(false);
 

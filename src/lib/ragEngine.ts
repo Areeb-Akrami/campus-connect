@@ -543,7 +543,7 @@ function getOrBuildChunkIndex(
     totalContentPages,
   };
 
-  if (chunkIndexCache.size > 12) {
+  if (chunkIndexCache.size >= 2) {
     const oldest = chunkIndexCache.keys().next().value;
     if (oldest) chunkIndexCache.delete(oldest);
   }

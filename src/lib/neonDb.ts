@@ -113,6 +113,31 @@ export async function initNeonSchema(): Promise<boolean> {
         created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
       );
 
+      CREATE TABLE IF NOT EXISTS campus_sessions (
+        token TEXT PRIMARY KEY,
+        user_id TEXT,
+        expiry BIGINT NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+      );
+
+      CREATE TABLE IF NOT EXISTS cc_jobs (
+        job_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        target_id TEXT NOT NULL,
+        owner_id TEXT,
+        label TEXT NOT NULL,
+        sha256 TEXT,
+        status TEXT NOT NULL,
+        stage TEXT NOT NULL,
+        processed INTEGER NOT NULL DEFAULT 0,
+        total INTEGER NOT NULL DEFAULT 0,
+        next_page INTEGER NOT NULL DEFAULT 1,
+        attempts INTEGER NOT NULL DEFAULT 0,
+        error TEXT,
+        created_at TIMESTAMPTZ NOT NULL,
+        updated_at TIMESTAMPTZ NOT NULL
+      );
+
       CREATE TABLE IF NOT EXISTS cc_users (
         id TEXT PRIMARY KEY,
         full_name TEXT NOT NULL,
@@ -563,6 +588,160 @@ export async function getNeonAccount(
     [id]
   );
   return res.rows[0] || null;
+}
+
+export async function saveNeonSession(token: string, userId: string | undefined, expiry: number): Promise<void> {
+  const p = getNeonPool();
+  if (!p) return;
+  try {
+    await initNeonSchema();
+    await p.query(
+      `INSERT INTO campus_sessions (token, user_id, expiry, updated_at)
+       VALUES ($1,$2,$3,NOW())
+       ON CONFLICT (token) DO UPDATE SET
+         user_id = EXCLUDED.user_id,
+         expiry = EXCLUDED.expiry,
+         updated_at = NOW()`,
+      [token, userId || null, expiry]
+    );
+  } catch (err) {
+    console.warn('[NeonDB] Session save warning:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function getNeonSession(token: string): Promise<{ userId?: string; expiry: number } | null> {
+  const p = getNeonPool();
+  if (!p) return null;
+  try {
+    await initNeonSchema();
+    const res = await p.query<{ user_id: string | null; expiry: string }>(
+      'SELECT user_id, expiry FROM campus_sessions WHERE token = $1',
+      [token]
+    );
+    const row = res.rows[0];
+    if (!row) return null;
+    const expiry = Number(row.expiry);
+    if (!Number.isFinite(expiry) || expiry <= Date.now()) {
+      void deleteNeonSession(token);
+      return null;
+    }
+    return { userId: row.user_id || undefined, expiry };
+  } catch {
+    return null;
+  }
+}
+
+export async function deleteNeonSession(token: string): Promise<void> {
+  const p = getNeonPool();
+  if (!p) return;
+  try {
+    await initNeonSchema();
+    await p.query('DELETE FROM campus_sessions WHERE token = $1', [token]);
+  } catch {
+    // ignore cleanup errors
+  }
+}
+
+export interface NeonJobRow {
+  jobId: string;
+  kind: string;
+  targetId: string;
+  ownerId?: string;
+  label: string;
+  sha256?: string;
+  status: string;
+  stage: string;
+  processed: number;
+  total: number;
+  nextPage: number;
+  attempts: number;
+  error?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export async function upsertNeonJob(job: NeonJobRow): Promise<void> {
+  const p = getNeonPool();
+  if (!p) return;
+  try {
+    await initNeonSchema();
+    await p.query(
+      `INSERT INTO cc_jobs (job_id, kind, target_id, owner_id, label, sha256, status, stage, processed, total, next_page, attempts, error, created_at, updated_at)
+       VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15)
+       ON CONFLICT (job_id) DO UPDATE SET
+         status = EXCLUDED.status,
+         stage = EXCLUDED.stage,
+         processed = EXCLUDED.processed,
+         total = EXCLUDED.total,
+         next_page = EXCLUDED.next_page,
+         attempts = EXCLUDED.attempts,
+         error = EXCLUDED.error,
+         updated_at = EXCLUDED.updated_at`,
+      [
+        job.jobId,
+        job.kind,
+        job.targetId,
+        job.ownerId || null,
+        job.label,
+        job.sha256 || null,
+        job.status,
+        job.stage,
+        job.processed,
+        job.total,
+        job.nextPage,
+        job.attempts,
+        job.error || null,
+        job.createdAt,
+        job.updatedAt,
+      ]
+    );
+  } catch (err) {
+    console.warn('[NeonDB] Job checkpoint warning:', err instanceof Error ? err.message : err);
+  }
+}
+
+export async function loadNeonJobs(limit = 100): Promise<NeonJobRow[]> {
+  const p = getNeonPool();
+  if (!p) return [];
+  try {
+    await initNeonSchema();
+    const res = await p.query<{
+      job_id: string;
+      kind: string;
+      target_id: string;
+      owner_id: string | null;
+      label: string;
+      sha256: string | null;
+      status: string;
+      stage: string;
+      processed: number;
+      total: number;
+      next_page: number;
+      attempts: number;
+      error: string | null;
+      created_at: Date | string;
+      updated_at: Date | string;
+    }>('SELECT * FROM cc_jobs ORDER BY updated_at DESC LIMIT $1', [limit]);
+    return res.rows.map((r) => ({
+      jobId: r.job_id,
+      kind: r.kind,
+      targetId: r.target_id,
+      ownerId: r.owner_id || undefined,
+      label: r.label,
+      sha256: r.sha256 || undefined,
+      status: r.status,
+      stage: r.stage,
+      processed: Number(r.processed || 0),
+      total: Number(r.total || 0),
+      nextPage: Number(r.next_page || 1),
+      attempts: Number(r.attempts || 0),
+      error: r.error || undefined,
+      createdAt: r.created_at instanceof Date ? r.created_at.toISOString() : String(r.created_at),
+      updatedAt: r.updated_at instanceof Date ? r.updated_at.toISOString() : String(r.updated_at),
+    }));
+  } catch {
+    return [];
+  }
 }
 
 export async function checkNeonHealth(): Promise<NeonHealthStatus> {

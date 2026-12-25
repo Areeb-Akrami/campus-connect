@@ -3,7 +3,7 @@ import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { loadPdfJsLazy } from './pdfRuntime.ts';
 import {
   classifyPdfPageType,
   isExerciseOrQuizPage,
@@ -92,6 +92,7 @@ export async function inspectPdfPageGraphics(
   let vectorPathCount = 0;
 
   try {
+    const pdfjsLib = await loadPdfJsLazy();
     const opList = await pdfjsPage.getOperatorList();
     const fnArray: number[] = Array.isArray(opList?.fnArray) ? opList.fnArray : [];
     const OPS = pdfjsLib.OPS as Record<string, number>;
@@ -741,6 +742,7 @@ async function detectFiguresFromPdfLayout(params: {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   let pdfDoc: any = null;
   try {
+    const pdfjsLib = await loadPdfJsLazy();
     pdfDoc = await pdfjsLib.getDocument({
       data: new Uint8Array(params.pdfBuffer),
       useSystemFonts: true,

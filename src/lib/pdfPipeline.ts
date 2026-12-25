@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
-import * as pdfjsLib from 'pdfjs-dist/legacy/build/pdf.mjs';
+import { loadPdfJsLazy, extractPdfPagesFromBufferViaPython } from './pdfRuntime.ts';
 import {
   hasPdfMagicBytes,
   INVALID_PDF_FORMAT_MESSAGE,
@@ -394,48 +394,66 @@ export async function extractPdfPagesWithOcr(
 
   const sha256 = computeSha256Hex(buffer);
 
-  // Load PDF document via Mozilla pdfjs-dist legacy Node ESM build
+  // Try fast, low-memory PyMuPDF subprocess first (avoids ~183 MB permanent pdfjs-dist RSS bloat in Node)
+  let pyPages: Array<{ pdfPage: number; text: string; imageCount: number; vectorPathCount: number }> | null = null;
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let pdfDoc: any;
-  try {
-    const loadingTask = pdfjsLib.getDocument({
-      data: new Uint8Array(buffer),
-      useSystemFonts: true,
-      disableFontFace: true,
-      verbosity: 0,
-    });
-    pdfDoc = await loadingTask.promise;
-  } catch (err: unknown) {
-    const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
-    const errMsg = err instanceof Error ? err.message : String(err);
+  let pdfDoc: any = null;
+  let totalPages = 0;
 
-    if (errName === 'PasswordException' || /password|encrypted/i.test(errMsg)) {
+  try {
+    const pyOut = await extractPdfPagesFromBufferViaPython(buffer, 2000, true);
+    totalPages = pyOut.totalPages;
+    pyPages = pyOut.pages;
+  } catch (pyErr: unknown) {
+    if (pyErr instanceof Error && pyErr.message === 'PASSWORD_PROTECTED') {
       throw new PdfPipelineError(
         'PASSWORD_PROTECTED',
         'This PDF is password-protected. Please remove the password protection and upload an unlocked PDF.',
         422
       );
     }
-    if (
-      errName === 'InvalidPDFException' ||
-      errName === 'FormatError' ||
-      errName === 'MissingPDFException' ||
-      /invalid pdf|corrupt|xref|unexpected end|stream must have data/i.test(errMsg)
-    ) {
+    // Fall back to lazy-loaded pdfjs-dist only if PyMuPDF runtime is unavailable
+    try {
+      const pdfjsLib = await loadPdfJsLazy();
+      const loadingTask = pdfjsLib.getDocument({
+        data: new Uint8Array(buffer),
+        useSystemFonts: true,
+        disableFontFace: true,
+        verbosity: 0,
+      });
+      pdfDoc = await loadingTask.promise;
+      totalPages = Number(pdfDoc.numPages || 0);
+    } catch (err: unknown) {
+      const errName = err && typeof err === 'object' && 'name' in err ? String((err as { name: unknown }).name) : '';
+      const errMsg = err instanceof Error ? err.message : String(err);
+
+      if (errName === 'PasswordException' || /password|encrypted/i.test(errMsg)) {
+        throw new PdfPipelineError(
+          'PASSWORD_PROTECTED',
+          'This PDF is password-protected. Please remove the password protection and upload an unlocked PDF.',
+          422
+        );
+      }
+      if (
+        errName === 'InvalidPDFException' ||
+        errName === 'FormatError' ||
+        errName === 'MissingPDFException' ||
+        /invalid pdf|corrupt|xref|unexpected end|stream must have data/i.test(errMsg)
+      ) {
+        throw new PdfPipelineError(
+          'CORRUPTED_PDF',
+          'This PDF appears corrupted or unreadable. Please re-export the PDF and try again.',
+          422
+        );
+      }
       throw new PdfPipelineError(
-        'CORRUPTED_PDF',
-        'This PDF appears corrupted or unreadable. Please re-export the PDF and try again.',
+        'UNSUPPORTED_PDF',
+        `Unable to parse this PDF document (${errMsg.slice(0, 120)}).`,
         422
       );
     }
-    throw new PdfPipelineError(
-      'UNSUPPORTED_PDF',
-      `Unable to parse this PDF document (${errMsg.slice(0, 120)}).`,
-      422
-    );
   }
 
-  const totalPages: number = Number(pdfDoc.numPages || 0);
   if (totalPages <= 0) {
     throw new PdfPipelineError(
       'EMPTY_PDF',
@@ -470,24 +488,41 @@ export async function extractPdfPagesWithOcr(
       let hasExplicitCaption = false;
       let hasEmbeddedImage = false;
       let pageType: TextbookPageType = 'content';
-      // eslint-disable-next-line @typescript-eslint/no-explicit-any
-      let page: any = null;
-      try {
-        page = await pdfDoc.getPage(pdfPageNum);
-        const textContent = await page.getTextContent();
-        extractedText = reconstructPageText(textContent.items || []);
-        const graphicSignals = await inspectPdfPageGraphics(
-          page,
-          pdfPageNum,
-          extractedText,
-          totalPages
-        );
-        hasEmbeddedImage = graphicSignals.imageCount > 0;
-        hasDiagramSignal = graphicSignals.hasDiagramSignal;
-        hasExplicitCaption = graphicSignals.captionLines.length > 0;
-      } finally {
-        if (page && typeof page.cleanup === 'function') {
-          page.cleanup();
+      const pyItem = pyPages ? pyPages.find((it) => it.pdfPage === pdfPageNum) : undefined;
+      if (pyItem) {
+        extractedText = pyItem.text.trim();
+        const pageClass = classifyPdfPageType({
+          pdfPage: pdfPageNum,
+          totalPages,
+          text: extractedText,
+        });
+        pageType = pageClass.pageType;
+        hasEmbeddedImage = pyItem.imageCount > 0;
+        const captionHit = /(?:^|\n)\s*(?:Figure|Fig\.?)\s*\d+(?:\.\d+)*\b/i.test(extractedText);
+        hasExplicitCaption = !pageClass.isNonContent && captionHit;
+        hasDiagramSignal =
+          !pageClass.isNonContent &&
+          (captionHit || pyItem.imageCount > 0 || pyItem.vectorPathCount >= 18);
+      } else {
+        // eslint-disable-next-line @typescript-eslint/no-explicit-any
+        let page: any = null;
+        try {
+          page = await pdfDoc.getPage(pdfPageNum);
+          const textContent = await page.getTextContent();
+          extractedText = reconstructPageText(textContent.items || []);
+          const graphicSignals = await inspectPdfPageGraphics(
+            page,
+            pdfPageNum,
+            extractedText,
+            totalPages
+          );
+          hasEmbeddedImage = graphicSignals.imageCount > 0;
+          hasDiagramSignal = graphicSignals.hasDiagramSignal;
+          hasExplicitCaption = graphicSignals.captionLines.length > 0;
+        } finally {
+          if (page && typeof page.cleanup === 'function') {
+            page.cleanup();
+          }
         }
       }
       let ocrApplied = false;
@@ -594,7 +629,7 @@ export async function extractPdfPagesWithOcr(
       });
     }
   } finally {
-    if (typeof pdfDoc.destroy === 'function') {
+    if (pdfDoc && typeof pdfDoc.destroy === 'function') {
       await pdfDoc.destroy().catch(() => undefined);
     }
   }

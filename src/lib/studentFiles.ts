@@ -1,6 +1,6 @@
-import { getDocument } from 'pdfjs-dist/legacy/build/pdf.mjs';
 import path from 'node:path';
 import { indexPaper, type PaperIndex } from './paperQuestions';
+import { extractPdfPagesFromBufferViaPython, loadPdfJsLazy } from './pdfRuntime';
 
 export interface StudentFile {
   name: string;
@@ -20,6 +20,22 @@ const formats: Record<string, string[]> = {
   sql: ['application/sql','text/sql','application/x-sql'], html: ['text/html'],
 };
 async function pdfText(bytes: Buffer, indexQuestions: boolean) {
+  const maxPages = indexQuestions ? 150 : 60;
+  try {
+    const pyOut = await extractPdfPagesFromBufferViaPython(bytes, maxPages, false);
+    let text = '';
+    const pages: string[] = [];
+    for (const item of pyOut.pages) {
+      if (text.length >= (indexQuestions ? 400000 : 24000)) break;
+      const line = item.text.trim();
+      pages.push(line);
+      if (line) text += '\n[Attachment page ' + item.pdfPage + '] ' + line;
+    }
+    return { extractedText: text.slice(0, 24000), paper: indexQuestions ? indexPaper(pages, pyOut.totalPages) : undefined };
+  } catch {
+    // Fall back to lazy pdfjs-dist only when PyMuPDF subprocess isn't available
+  }
+  const { getDocument } = await loadPdfJsLazy();
   const task = getDocument({
     data: new Uint8Array(bytes), useSystemFonts: false, stopAtErrors: true,
     standardFontDataUrl: path.resolve('node_modules/pdfjs-dist/standard_fonts').replaceAll('\\','/') + '/',
@@ -31,7 +47,7 @@ async function pdfText(bytes: Buffer, indexQuestions: boolean) {
     for (let n = 1; n <= Math.min(pdf.numPages, indexQuestions ? 150 : 60) && text.length < (indexQuestions ? 400000 : 24000); n++) {
       const page = await pdf.getPage(n);
       const content = await page.getTextContent();
-      const line = content.items.map(i => 'str' in i ? i.str + (i.hasEOL ? '\n' : ' ') : '').join('').trim();
+      const line = content.items.map((i: unknown) => (i && typeof i === 'object' && 'str' in i) ? String((i as { str: string }).str) + ((i as { hasEOL?: boolean }).hasEOL ? '\n' : ' ') : '').join('').trim();
       pages.push(line);
       if (line) text += '\n[Attachment page ' + n + '] ' + line;
       page.cleanup();
