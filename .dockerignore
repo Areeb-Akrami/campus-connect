@@ -16,3 +16,6 @@
 **/*.test.*
 **/*.pem
 **/*.key
+
+!server-assets/
+!server-assets/forouzan-24-10.png

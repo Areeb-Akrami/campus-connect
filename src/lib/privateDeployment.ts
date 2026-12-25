@@ -23,7 +23,7 @@ export function privateDeployment(app:Express, env=process.env, accounts=false) 
   const sessions=new Map<string,{expiry:number;userId?:string}>();
   const failures:number[]=[];
   app.disable('x-powered-by');
-  app.get('/healthz',(_req,res)=>res.type('text').send('ok'));
+  app.get('/healthz',(_req,res)=>res.set('X-Campus-Release',process.env.RENDER_GIT_COMMIT || 'local').type('text').send('ok'));
   app.use((req,res,next)=>{
     res.set({'Cache-Control':'private, no-store','X-Content-Type-Options':'nosniff',
       'X-Frame-Options':'SAMEORIGIN','Referrer-Policy':'same-origin',

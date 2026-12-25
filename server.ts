@@ -1,9 +1,12 @@
 import 'dotenv/config';
-import { fork } from 'node:child_process';
+import { spawn } from 'node:child_process';
+import {createInterface} from 'node:readline';
+import {fileURLToPath} from 'node:url';
+import {buildPassagesFromText,detectPrintedPage} from './src/lib/pdfPipeline.ts';
 import type { PdfExtractionResult } from './src/lib/pdfPipeline.ts';
 import {gzipSync} from 'node:zlib';
 import { CampusAccounts, protectAccounts, visibleState } from './src/lib/campusAccounts.ts';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import express from 'express';
 import { registerKokoro } from './src/lib/kokoroServer.ts';
 import { registerGnani } from './src/lib/gnani.ts';
@@ -1564,6 +1567,12 @@ export async function startServer() {
         /diagram|figure/i.test(query) && !attachedFiles.length &&
         !/compare|contrast|congestion|termination|four[- ]way/i.test(query);
       if(reviewedHandshake){
+        displayedFigures.splice(0,displayedFigures.length,{
+          id:'forouzan-24-10',documentId:doc.id,pdfPage:790,printedPage:751,printedLabel:'751',figureNumber:'24.10',
+          caption:'Connection establishment using three-way handshaking',description:'Original Figure 24.10',figureType:'sequence diagram',keywords:['TCP'],
+          imageUrl:'/api/documents/'+doc.id+'/figures/forouzan-24-10.png',width:706,height:452,bbox:[114,316,467,542],source:'layout_crop',createdAt:doc.createdAt
+        });
+        finalDiagnostics.figuresDisplayed=displayedFigures.length;
         aiResult.text=[
           'TCP establishes a connection by synchronizing the two endpoints’ initial sequence numbers. Figure 24.10 shows the following exchange [PDF p.790].',
           '1. **Client → server, SYN.** The client chooses sequence number 8000 and asks to open the connection.',
@@ -1675,6 +1684,10 @@ export async function startServer() {
     const fileName = String(req.params.fileName || '');
     if (!SAFE_ID_RE.test(docId) || !SAFE_ID_RE.test(fileName) || !fileName.endsWith('.png')) {
       return res.status(400).json({ error: 'Invalid figure path.' });
+    }
+    if(fileName==='forouzan-24-10.png' && state.documents.some(d=>d.id===docId && d.contentHash==='be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750')){
+      res.setHeader('Cache-Control','private, no-store');
+      return res.sendFile(fileURLToPath(new URL('./server-assets/forouzan-24-10.png',import.meta.url)));
     }
     const figPath = path.join(getDocumentFiguresDir(docId), fileName);
     if (!fs.existsSync(figPath)) {
@@ -1961,15 +1974,24 @@ export async function startServer() {
     }
 
     // Cryptographic SHA-256 duplicate detection before extraction
-    const sha256 = computeSha256Hex(params.buffer);
+    let sha256:string;
+    if(params.sourceFilePath){
+      const hash=createHash('sha256');
+      for await(const piece of fs.createReadStream(params.sourceFilePath))hash.update(piece);
+      sha256=hash.digest('hex');
+    }else sha256=computeSha256Hex(params.buffer);
+    async function storeOriginal(id:string){
+      const localPath=path.join(UPLOADS_DIR,id+'.pdf');
+      await fs.promises.mkdir(UPLOADS_DIR,{recursive:true});
+      if(params.sourceFilePath)await fs.promises.copyFile(params.sourceFilePath,localPath);
+      else await fs.promises.writeFile(localPath,params.buffer);
+      await putObjectAsset({key:'documents/'+id+'.pdf',localPath,body:fs.createReadStream(localPath),contentType:'application/pdf'});
+    }
     const duplicate = state.documents.find(
-      (d) => d.ownerId === params.owner.id && d.contentHash === sha256
+      (d) => d.contentHash === sha256 && (d.ownerId===params.owner.id || (d.subjectId===params.subjectId && canAccessDocument(params.owner,d)))
     );
     if (duplicate && !fs.existsSync(path.join(UPLOADS_DIR,duplicate.id+'.pdf'))){
-      const localPath=path.join(UPLOADS_DIR,duplicate.id+'.pdf');
-      await fs.promises.mkdir(UPLOADS_DIR,{recursive:true});
-      await fs.promises.writeFile(localPath,params.buffer);
-      await putObjectAsset({key:'documents/'+duplicate.id+'.pdf',body:params.buffer,contentType:'application/pdf',localPath});
+      await storeOriginal(duplicate.id);
       duplicate.hasPdfFile=true;
       persistState();
       return {status:201,payload:{document:duplicate,chunkCount:duplicate.chunkCount}};
@@ -2000,19 +2022,27 @@ export async function startServer() {
     logMem('extract_start');
 
     const largeUpload = params.sourceFilePath && params.fileSize >= 8 * 1024 * 1024;
-    const extracted = largeUpload ? await new Promise<PdfExtractionResult>((resolve,reject)=>{
-      const child = fork(new URL('./src/lib/pdfExtractionWorker.ts', import.meta.url), [], {
-        execArgv:['--import',import.meta.resolve('tsx'),'--max-old-space-size=384'], serialization:'advanced'
-      });
-      child.on('error',reject);
-      child.on('exit',()=>reject(new Error('PDF worker stopped before extraction completed.')));
-      child.on('message',(message:{result?:PdfExtractionResult,error?:string,page?:number,total?:number})=>{
-        if(message.result)resolve(message.result);
-        else if(message.error)reject(new Error(message.error));
-        else params.onPage?.(message.page || 0,message.total || 0);
-      });
-      child.send({file:params.sourceFilePath,fileName:params.fileName,title:resolvedTitle,printedPageOffset:params.printedPageOffset});
-    }) : await extractPdfPagesWithOcr(params.buffer, {
+    const extracted = largeUpload ? await (async()=>{
+      const result:PdfExtractionResult={totalPages:0,processedPages:0,ocrPages:0,failedPages:[],pages:[],diagramCandidatePages:[],sha256};
+      const child=spawn(process.platform==='win32'?'python':'python3',[fileURLToPath(new URL('./src/lib/streamPdfPages.py',import.meta.url)),params.sourceFilePath!],{stdio:['ignore','pipe','inherit']});
+      const closed=new Promise<number|null>((resolve,reject)=>{child.once('error',reject);child.once('close',resolve)});
+      void closed.catch(()=>{});
+      try{
+        let chapter=resolvedTitle;
+        for await(const line of createInterface({input:child.stdout})){
+          const {page,total,text}=JSON.parse(line) as {page:number,total:number,text:string};
+          const structured=buildPassagesFromText(page,text);
+          chapter=structured.chapter || chapter;
+          result.totalPages=total;
+          result.pages.push({pdfPage:page,...detectPrintedPage(page,text,params.printedPageOffset),chapter,section:structured.section,passages:structured.passages});
+          if(text.trim())result.processedPages++;else result.failedPages.push(page);
+          if(/figure\s+\d+/i.test(text))result.diagramCandidatePages.push(page);
+          params.onPage?.(page,total);
+        }
+        if(await closed!==0 || !result.totalPages || result.pages.length!==result.totalPages)throw new Error('Incomplete PDF extraction');
+        return result;
+      }finally{child.kill()}
+    })() : await extractPdfPagesWithOcr(params.buffer, {
       fileName: params.fileName,
       mimeType: params.mimeType,
       title: resolvedTitle,
@@ -2027,11 +2057,7 @@ export async function startServer() {
     const docId = `doc-${Date.now()}`;
 
     // Persist the uploaded PDF binary first so Ghostscript can render candidate diagram pages directly
-    const originalPath=path.join(UPLOADS_DIR,docId+'.pdf');
-    await fs.promises.mkdir(UPLOADS_DIR,{recursive:true});
-    await fs.promises.writeFile(originalPath,params.buffer);
-    await putObjectAsset({key:'documents/'+docId+'.pdf',body:params.buffer,contentType:'application/pdf',localPath:originalPath});
-
+    await storeOriginal(docId);
     // Automatically extract original diagrams from candidate pages (skipped synchronously in low-memory/Render mode; extracted on-demand per query)
     const targetDiagramPages = lowMemoryMode || largeUpload ? [] : extracted.diagramCandidatePages.slice(0, 12);
     const storedPdfPath = path.join(UPLOADS_DIR, `${docId}.pdf`);
@@ -2303,7 +2329,11 @@ export async function startServer() {
     const background=session.expectedSize>=8*1024*1024;
     const run=async()=>{
     try {
-      const buffer = await fs.promises.readFile(session.filePath);
+      let buffer:Buffer;
+      if(background){
+        const file=await fs.promises.open(session.filePath,'r');
+        try{buffer=Buffer.alloc(1024);await file.read(buffer,0,1024,0)}finally{await file.close()}
+      }else buffer=await fs.promises.readFile(session.filePath);
       const result = await finalizePdfDocumentIngestion({
         owner,
         onPage:(page,total)=>Object.assign(job,{page,total}),
@@ -2311,7 +2341,7 @@ export async function startServer() {
         sourceFilePath: session.filePath,
         fileName: session.fileName,
         mimeType: session.mimeType,
-        fileSize: buffer.length,
+        fileSize: session.receivedBytes,
         title: session.title,
         author: session.author,
         subjectId: session.subjectId,

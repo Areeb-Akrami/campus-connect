@@ -125,7 +125,7 @@ function reconstructPageText(items: unknown[]): string {
  * Detects a printed page number from a standalone running header or footer line,
  * or falls back to applying the configured front-matter offset.
  */
-function detectPrintedPage(
+export function detectPrintedPage(
   pdfPage: number,
   rawText: string,
   printedPageOffset: number
@@ -170,7 +170,7 @@ function detectPrintedPage(
   return { printedPage: pdfPage, printedLabel: String(pdfPage) };
 }
 
-function buildPassagesFromText(pdfPage: number, text: string): {
+export function buildPassagesFromText(pdfPage: number, text: string): {
   chapter: string | null;
   section: string;
   passages: TextbookPassage[];

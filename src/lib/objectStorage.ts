@@ -49,13 +49,13 @@ export function getObjectStorageStatus(): ObjectStorageStatus {
 
 export async function putObjectAsset(params: {
   key: string;
-  body: Buffer | Uint8Array | string;
+  body: Buffer | Uint8Array | string | fs.ReadStream;
   contentType: string;
   localPath?: string;
 }): Promise<{ provider: 's3' | 'local'; bucket: string; key: string; signedUrl: string | null }> {
   const bucket = getS3Bucket();
   const byteLength =
-    typeof params.body === 'string' ? Buffer.byteLength(params.body, 'utf8') : params.body.byteLength;
+    params.body instanceof fs.ReadStream ? (await fs.promises.stat(params.localPath!)).size : typeof params.body === 'string' ? Buffer.byteLength(params.body, 'utf8') : params.body.byteLength;
   const s3 = getS3Client();
 
   if (s3) {
@@ -64,6 +64,7 @@ export async function putObjectAsset(params: {
         Bucket: bucket,
         Key: params.key,
         Body: params.body,
+        ContentLength: byteLength,
         ContentType: params.contentType,
       })
     );
@@ -79,6 +80,7 @@ export async function putObjectAsset(params: {
     return { provider: 's3', bucket, key: params.key, signedUrl };
   }
 
+  if(params.body instanceof fs.ReadStream)params.body.destroy();
   await upsertStorageObjectRecord({
     objectKey: params.key,
     bucket,
