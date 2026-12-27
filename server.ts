@@ -1,4 +1,3 @@
-import { indexedDocumentChunks } from './src/lib/ragEngine.ts';
 import { saveOriginalPdf, serveStoredOriginal, deleteOriginalPdf } from './src/lib/originalPdfStore.ts';
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
@@ -1225,6 +1224,7 @@ export async function startServer() {
         return res.json({ ...result, text: cleanCitations(result.text, []), marks: result.examMarks, citations: [], followUps: [], isConversational: mode === 'tutor', targetPdfPage: null });
       }
       const retrievalOptions = {
+        boundedSearch: isLowMemoryEnvironment() || doc.pages.length > 200,
         maxChunks: mode === 'tutor' ? 12 : 8,
         expandAdjacentPages: mode === 'tutor' && !context.isNavigationCommand && !asksExplicitCurrentPage,
         excludePagesForExpansion:
@@ -1278,7 +1278,7 @@ export async function startServer() {
           query: searchQuery,
           documentId: doc.id,
           limit: mode === 'tutor' ? 8 : 6,
-          localChunks: boundedSearch ? indexedDocumentChunks(doc) : undefined,
+          localChunks: retrieval.vectorCandidates,
           geminiClient: getGeminiClient(),
         }).catch(() => []);
         if (vectorHits.length > 0) {

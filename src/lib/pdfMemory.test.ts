@@ -7,6 +7,18 @@ import { SEED_DOCUMENTS } from '../data/seedData';
 import { chunkDocumentPages, retrieveEvidence } from './ragEngine';
 import { searchDocumentVectors } from './qdrantVectorStore';
 
+test('large-book search finds a topic near the end and keeps its original id', () => {
+  const seed = SEED_DOCUMENTS[0];
+  const pages = Array.from({length:300}, (_, i) => ({
+    ...seed.pages[0], pdfPage:i+1, pageType:'content' as const,
+    passages:[{...seed.pages[0].passages[0], id:'p'+i, heading:'Networks',
+      text:i === 291 ? 'TCP flow control prevents receiver overflow.' : 'An unrelated network topic.'}]
+  }));
+  const result = retrieveEvidence('What is TCP flow control?', {...seed, pages, totalPdfPages:300}, 1, {boundedSearch:true});
+  assert.equal(result.chunks[0].chunkId, seed.id + '-c292');
+  assert.ok(result.vectorCandidates && result.vectorCandidates.length < 50);
+});
+
 test('selective page retrieval preserves original passage identifiers', () => {
   const book = SEED_DOCUMENTS[0];
   const all = chunkDocumentPages(book.id, book.pages);

@@ -457,9 +457,10 @@ function computeDocSignature(doc: Pick<AcademicDocument, 'id' | 'pages' | 'total
 }
 
 function getOrBuildChunkIndex(
-  doc: Pick<AcademicDocument, 'id' | 'title' | 'pages' | 'totalPdfPages'>
+  doc: Pick<AcademicDocument, 'id' | 'title' | 'pages' | 'totalPdfPages'>,
+  selected?: Set<number>
 ): CachedChunkIndex {
-  const sig = computeDocSignature(doc);
+  const sig = computeDocSignature(doc) + (selected ? ':' + [...selected].join(',') : '');
   const cached = chunkIndexCache.get(doc.id);
   if (cached && cached.signature === sig) return cached;
 
@@ -467,13 +468,14 @@ function getOrBuildChunkIndex(
   if (doc.pages.length > 200 || [...chunkIndexCache.values()].some(item => item.pageByNum.size > 200)) {
     chunkIndexCache.clear();
   }
-  const chunks = chunkDocumentPages(doc.id, doc.pages);
+  const chunks = chunkDocumentPages(doc.id, doc.pages, undefined, selected ? page => selected.has(page.pdfPage) : undefined);
   const pageByNum = new Map<number, TextbookPage>();
   const chunksByPage = new Map<number, DocumentChunk[]>();
   const nonContentPages = new Set<number>();
   const exercisePages = new Set<number>();
 
   for (const page of doc.pages) {
+    if (selected && !selected.has(page.pdfPage)) continue;
     pageByNum.set(page.pdfPage, page);
     if (isProblemsPage(page)) {
       exercisePages.add(page.pdfPage);
@@ -562,10 +564,32 @@ function getOrBuildChunkIndex(
   return built;
 }
 
-// Semantic retrieval already built this index. Share the same immutable
-// passages with the local vector scorer instead of cloning the whole book.
-export function indexedDocumentChunks(doc: AcademicDocument) {
-  return getOrBuildChunkIndex(doc).chunks;
+// Scan all page text before building costly token metadata. Keep original
+// page numbers and passage IDs, including the pages around strong matches.
+function shortlist(pages: TextbookPage[], query: string, current?: number) {
+  const terms = [...new Set(tokenizeRaw(query).map(stemToken))].filter(t => t.length > 1);
+  if (!terms.length || terms.length > 24) return;
+  const phrases = buildQueryPhrases(query).slice(0, 8);
+  const ranked = [];
+  for (const page of pages) {
+    if (isNonContentPageType(page.pageType)) continue;
+    const body = page.passages.map(p => [p.heading, p.text, p.diagramCaption, p.tableRows?.join(' ')].join(' ')).join(' ').toLowerCase();
+    let score = 0;
+    for (const term of terms) if (body.includes(term)) score++;
+    if (!score) continue;
+    for (const phrase of phrases) if (body.includes(phrase)) score += 4;
+    ranked.push({page:page.pdfPage, score});
+  }
+  if (!ranked.length) return;
+  ranked.sort((a,b) => b.score - a.score);
+  const selected = new Set<number>();
+  if (current) selected.add(current);
+  for (const {page} of ranked.slice(0,32)) selected.add(page);
+  for (const {page} of ranked.slice(0,8)) {
+    selected.add(page - 1);
+    selected.add(page + 1);
+  }
+  return selected;
 }
 
 function getIdf(index: CachedChunkIndex, token: string): number {
@@ -749,12 +773,14 @@ export function resolveActiveTopicFromPage(
 }
 
 export interface RetrievalOptions {
+  boundedSearch?: boolean;
   maxChunks?: number;
   expandAdjacentPages?: boolean;
   excludePagesForExpansion?: number[];
 }
 
 export interface RetrievalResult {
+  vectorCandidates?: DocumentChunk[];
   resolution: ExtendedRagResolution;
   chunks: DocumentChunk[];
   citations: RagCitation[];
@@ -778,7 +804,9 @@ export function retrieveEvidence(
   });
   // Explicit page requests need no global vocabulary or scoring metadata.
   const exact = ['exact_pdf_page','exact_printed_page','page_range'].includes(resolution.intent);
-  const index = exact ? undefined : getOrBuildChunkIndex(activeDocument);
+  const selected = options?.boundedSearch && resolution.intent === 'semantic' && activeDocument.pages.length > 200
+    ? shortlist(activeDocument.pages, query, currentPdfPage) : undefined;
+  const index = exact ? undefined : getOrBuildChunkIndex(activeDocument, selected);
   const allChunks = index?.chunks ?? chunkDocumentPages(activeDocument.id, activeDocument.pages, undefined, page => {
     if (resolution.intent === 'exact_pdf_page') return page.pdfPage === resolution.requestedPdfPage;
     if (resolution.intent === 'exact_printed_page') return page.printedPage === resolution.requestedPrintedPage;
@@ -1124,7 +1152,7 @@ export function retrieveEvidence(
     score,
   }));
 
-  return { resolution, chunks, citations };
+  return { resolution, chunks, citations, ...(options?.boundedSearch && index ? {vectorCandidates:index.chunks} : {}) };
 }
 
 export function verifyCitations(
