@@ -88,15 +88,7 @@ export function computeDeterministic384Embedding(text: string, dims = DEFAULT_VE
 
   if (tokens.length === 0) return vec;
 
-  const features: Array<{ term: string; weight: number }> = [];
-  for (let i = 0; i < tokens.length; i += 1) {
-    features.push({ term: tokens[i], weight: 1.0 });
-    if (i < tokens.length - 1) {
-      features.push({ term: `${tokens[i]} ${tokens[i + 1]}`, weight: 1.5 });
-    }
-  }
-
-  for (const { term, weight } of features) {
+  function add(term: string, weight: number) {
     let h = 2166136261;
     for (let i = 0; i < term.length; i += 1) {
       h ^= term.charCodeAt(i);
@@ -107,12 +99,17 @@ export function computeDeterministic384Embedding(text: string, dims = DEFAULT_VE
     vec[idx] += sign * weight;
   }
 
+  for (let i = 0; i < tokens.length; i++) {
+    add(tokens[i], 1);
+    if (i + 1 < tokens.length) add(tokens[i] + ' ' + tokens[i + 1], 1.5);
+  }
+
   let normSq = 0;
   for (let i = 0; i < dims; i += 1) normSq += vec[i] * vec[i];
   const norm = Math.sqrt(normSq);
   if (norm > 0) {
     for (let i = 0; i < dims; i += 1) {
-      if (vec[i] !== 0) vec[i] = Number((vec[i] / norm).toFixed(6));
+      if (vec[i] !== 0) vec[i] = Math.round((vec[i] / norm) * 1e6) / 1e6;
     }
   }
   return vec;

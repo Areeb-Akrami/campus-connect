@@ -416,7 +416,11 @@ export async function generateUnifiedAnswer(
 
   const errors: Record<string, string> = {};
 
-  const deadline = params.liveLesson ? Date.now() + 16000 : Infinity;
+  // Bound failover for hosted textbook turns. Keep full budgets for local
+  // Ollama, explicit provider choices and multimodal/exam paper workloads.
+  const hostedText = process.env.RENDER === 'true' && params.chunks.length > 0 &&
+    !files.length && !imageBase64List.length && !params.preferredProvider && !wantsWeb;
+  const deadline = params.liveLesson ? Date.now() + 16000 : hostedText ? Date.now() + 23000 : Infinity;
   for (const provider of providerChain) {
     if (Date.now() >= deadline) break;
     // --- 1. GEMINI PROVIDER ---
@@ -436,13 +440,14 @@ export async function generateUnifiedAnswer(
           for (const b64 of imageBase64List.slice(0, 3)) {
             parts.push({ inlineData: { mimeType: 'image/png', data: b64 } });
           }
-          parts.push({ text: tutoring ? userPrompt : promptWithHistory });
+          const useRest = tutoring || model === 'gemini-3.1-flash-lite';
+          parts.push({ text: useRest ? userPrompt : promptWithHistory });
 
-          const budget = params.liveLesson ? 6500 : 14000;
+          const budget = params.liveLesson ? 6500 : hostedText && health.groq.available ? 8000 : 14000;
           const timeout = Math.max(1, Math.min(budget, deadline - Date.now()));
           const signal = AbortSignal.timeout(timeout);
           let text = '';
-          if (tutoring || model === 'gemini-3.1-flash-lite') {
+          if (useRest) {
             // One bounded request per model. No SDK retries during a voice turn.
             const response = await fetch(`https://generativelanguage.googleapis.com/v1beta/models/${model}:generateContent`, {
               method: 'POST', signal, redirect: 'error',
@@ -485,6 +490,7 @@ export async function generateUnifiedAnswer(
         } catch (err: unknown) {
           if (tutoring) console.warn('Tutor Gemini failure', model, err instanceof Error ? err.name : 'Unknown', err instanceof Error && /^Gemini HTTP \d+$/.test(err.message) ? err.message : '');
           errors.gemini = err instanceof Error ? err.message : String(err);
+          if (hostedText && health.groq.available && err instanceof Error && err.name === 'TimeoutError') break;
         }
       }
     }

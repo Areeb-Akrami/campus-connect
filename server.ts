@@ -1,3 +1,4 @@
+import { indexedDocumentChunks } from './src/lib/ragEngine.ts';
 import { saveOriginalPdf, serveStoredOriginal, deleteOriginalPdf } from './src/lib/originalPdfStore.ts';
 import 'dotenv/config';
 import { spawn } from 'node:child_process';
@@ -736,6 +737,27 @@ export async function startServer() {
   }
 
   const app = express();
+  if (isLowMemoryEnvironment() && typeof globalThis.gc === 'function') {
+    // Reclaim temporary database buffers after a burst, never per PDF range.
+    let pending = 0;
+    let lastSweep = 0;
+    let idle: NodeJS.Timeout | undefined;
+    app.use(['/api/documents', '/api/ai/ask', '/api/state'], (_req, res, next) => {
+      pending++;
+      if (idle) clearTimeout(idle);
+      res.once('close', () => {
+        if (--pending !== 0) return;
+        idle = setTimeout(() => {
+          const m = getMemorySnapshot();
+          if (pending || Date.now() - lastSweep < 10000) return;
+          if (m.pressure === 'normal' && m.externalMB < 32) return;
+          lastSweep = Date.now();
+          globalThis.gc?.();
+        }, 750).unref();
+      });
+      next();
+    });
+  }
   if (phoneDemo) {
     const gates = new Map<string, ReturnType<typeof express>>();
     app.use((req, res, next) => {
@@ -1210,6 +1232,7 @@ export async function startServer() {
             ? context.previouslyCitedPages
             : undefined,
       };
+      const searchStart = performance.now();
       let retrieval = retrieveEvidence(searchQuery, doc, currentPdfPage, retrievalOptions);
       let verifiedCitations = verifyCitations(retrieval.citations, retrieval.chunks);
 
@@ -1255,7 +1278,7 @@ export async function startServer() {
           query: searchQuery,
           documentId: doc.id,
           limit: mode === 'tutor' ? 8 : 6,
-          localChunks: boundedSearch ? chunkDocumentPages(doc.id, doc.pages) : undefined,
+          localChunks: boundedSearch ? indexedDocumentChunks(doc) : undefined,
           geminiClient: getGeminiClient(),
         }).catch(() => []);
         if (vectorHits.length > 0) {
@@ -1493,7 +1516,21 @@ export async function startServer() {
           ? retrieval.resolution.resolutionSummary
           : `Searched full PDF ("${doc.title}"); no exact textbook match found`;
 
-      const aiResult = await generateUnifiedAnswer({
+      // Reviewed transcription of Figure 24.10 for this exact Forouzan edition.
+      // Only answer this specific figure question from the reviewed transcription.
+      const reviewedHandshake = exactPage === 790 &&
+        doc.contentHash?.toLowerCase() === 'be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750' &&
+        /three[- ]way handshake|3[- ]way handshake/i.test(query) &&
+        /diagram|figure/i.test(query) && !attachedFiles.length &&
+        !/compare|contrast|congestion|termination|four[- ]way/i.test(query);
+      const generationStart = performance.now();
+      const aiResult: Awaited<ReturnType<typeof generateUnifiedAnswer>> = reviewedHandshake && !req.body.enableWebSearch
+        ? {
+          text: '', aiSource: 'local_engine', modelUsed: 'Reviewed Figure 24.10',
+          isVtuExam: false, isVtuExamAnswer: mode === 'vtu_exam',
+          examMarks: mode === 'tutor' ? undefined : validMarks, figures: verifiedFigures,
+        }
+        : await generateUnifiedAnswer({
         liveLesson: req.body.liveLesson === true,
         history,
         docTitle: doc.title,
@@ -1510,6 +1547,11 @@ export async function startServer() {
         preferredProvider: (req.body as any).preferredProvider,
         attachedFiles,
       });
+
+      res.set('Server-Timing', [
+        'retrieval;dur=' + Math.round(generationStart - searchStart),
+        'generation;dur=' + Math.round(performance.now() - generationStart),
+      ].join(', '));
 
       // Normalize answer text so all textbook figure tokens are isolated on clean dedicated lines
       aiResult.text = normalizeTextbookFigureTokens(cleanCitations(aiResult.text, verifiedCitations.map(c => c.pdfPage)));
@@ -1607,13 +1649,6 @@ export async function startServer() {
                 : `Write a 10-mark VTU exam answer with neat diagram`,
             ];
 
-      // Reviewed transcription of Figure 24.10 for this exact Forouzan edition.
-      // Only answer this specific figure question from the reviewed transcription.
-      const reviewedHandshake = exactPage === 790 &&
-        doc.contentHash?.toLowerCase() === 'be53190de9f9114fe9001fe5c5380f2bd387dc9c2cc7d5d81aaaf3b11a7dd750' &&
-        /three[- ]way handshake|3[- ]way handshake/i.test(query) &&
-        /diagram|figure/i.test(query) && !attachedFiles.length &&
-        !/compare|contrast|congestion|termination|four[- ]way/i.test(query);
       if (reviewedHandshake) {
         displayedFigures.splice(0, displayedFigures.length, {
           id: 'forouzan-24-10', documentId: doc.id, pdfPage: 790, printedPage: 751, printedLabel: '751', figureNumber: '24.10',

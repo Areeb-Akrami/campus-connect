@@ -562,6 +562,12 @@ function getOrBuildChunkIndex(
   return built;
 }
 
+// Semantic retrieval already built this index. Share the same immutable
+// passages with the local vector scorer instead of cloning the whole book.
+export function indexedDocumentChunks(doc: AcademicDocument) {
+  return getOrBuildChunkIndex(doc).chunks;
+}
+
 function getIdf(index: CachedChunkIndex, token: string): number {
   if (index.totalContentPages <= 4) return 1.25;
   const stem = stemToken(token);
