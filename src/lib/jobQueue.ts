@@ -241,7 +241,7 @@ async function pumpQueue(): Promise<void> {
   try {
     while (true) {
       const next = Array.from(jobs.values())
-        .filter((j) => j.status === 'queued')
+        .filter((j) => j.status === 'queued' || j.status === 'paused_memory')
         .sort((a, b) => a.createdAt.localeCompare(b.createdAt))[0];
       if (!next) break;
 
@@ -278,12 +278,12 @@ async function pumpQueue(): Promise<void> {
 
       try {
         await handler(next, checkpoint);
-        if (next.status === 'running') {
+        if (getJob(next.jobId)?.status === 'running') {
           next.status = 'completed';
           next.stage = next.stage || 'Complete';
           next.updatedAt = new Date().toISOString();
           persistJob(next);
-        } else if (next.status === 'paused_memory') {
+        } else if (getJob(next.jobId)?.status === 'paused_memory') {
           schedulePump(4000);
           break;
         }

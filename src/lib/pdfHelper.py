@@ -245,6 +245,19 @@ def main():
     cmd = sys.argv[1]
     if cmd == "info":
         get_pdf_info(sys.argv[2])
+    elif cmd == "words":
+        with pymupdf.open(sys.argv[2]) as doc:
+            page = doc[int(sys.argv[3]) - 1]
+            print(json.dumps({"width": page.rect.width, "height": page.rect.height,
+                              "words": [word[:5] for word in page.get_text("words")]}))
+    elif cmd == "subset":
+        with pymupdf.open(sys.argv[2]) as original, pymupdf.open() as subset:
+            for number in sys.argv[3].split(","):
+                index = int(number) - 1
+                if index < 0 or index >= len(original):
+                    raise ValueError("Invalid OCR page")
+                subset.insert_pdf(original, from_page=index, to_page=index)
+            sys.stdout.buffer.write(subset.tobytes(garbage=1))
     elif cmd == "extract_lines":
         extract_lines_batch(sys.argv[2], int(sys.argv[3]), int(sys.argv[4]))
     elif cmd == "extract_batch":

@@ -514,8 +514,7 @@ function ensureDocumentOcrProcessed(docId: string): Promise<void> {
     if (pendingPages.length === 0) return;
 
     try {
-      const pdfBuffer = fs.readFileSync(storedPdfPath);
-      const srcDoc = await PDFDocument.load(pdfBuffer, { ignoreEncryption: false });
+      const parallelBatches = isLowMemoryEnvironment() ? 1 : 3;
 
       const batches: number[][] = [];
       for (let i = 0; i < pendingPages.length; i += 6) {
@@ -527,17 +526,16 @@ function ensureDocumentOcrProcessed(docId: string): Promise<void> {
       const recoveredSet = new Set<number>();
 
       const runBatches = async (batchList: number[][]) => {
-        for (let i = 0; i < batchList.length; i += 3) {
-          const wave = batchList.slice(i, i + 3);
+        for (let i = 0; i < batchList.length; i += parallelBatches) {
+          const wave = batchList.slice(i, i + parallelBatches);
           const waveResults = await Promise.all(
             wave.map((batchPages) =>
               ocrScannedPageBatch({
                 ai,
-                pdfBuffer,
+                pdfPath: storedPdfPath,
                 pdfPages: batchPages,
                 totalPages: doc.totalPdfPages || doc.pages.length,
                 printedPageOffset: doc.printedPageOffset ?? 0,
-                srcDoc,
               })
             )
           );
@@ -588,6 +586,7 @@ function ensureDocumentOcrProcessed(docId: string): Promise<void> {
       }
 
       // Sync updated OCR chunks into Qdrant + local 384-dim vector store
+      if (isLowMemoryEnvironment() && !getQdrantConfig().url) return;
       const finalChunks = chunkDocumentPages(doc.id, doc.pages, state.settings.embeddingModel);
       await upsertDocumentChunksToQdrant({
         documentId: doc.id,
@@ -626,7 +625,6 @@ function ensureDocumentDiagramsExtracted(docId: string): Promise<void> {
     if (remaining.length === 0) return;
 
     try {
-      const pdfBuffer = fs.readFileSync(storedPdfPath);
       const ai = getGeminiClient();
       const model = state.settings.generationModel || 'gemini-4-hydrogen';
 
@@ -635,7 +633,6 @@ function ensureDocumentDiagramsExtracted(docId: string): Promise<void> {
         const out = await extractFiguresForDocumentPages({
           docId: doc.id,
           pdfPath: storedPdfPath,
-          pdfBuffer,
           pages: doc.pages,
           targetPages: batch,
           geminiClient: ai,
@@ -1228,7 +1225,8 @@ export async function startServer() {
         (doc.ingestionJob?.failedPages?.length || 0) > 0 &&
         fs.existsSync(storedPdfPath) &&
         getGeminiClient() &&
-        (retrieval.chunks.length === 0 || (wantsVisualDiagram && (doc.figures?.length || 0) === 0))
+        (retrieval.chunks.length === 0 || (wantsVisualDiagram &&
+          doc.ingestionJob.failedPages.some(page => retrieval.chunks.some(chunk => chunk.pdfPage === page))))
       ) {
         await Promise.race([
           ensureDocumentOcrProcessed(doc.id),
@@ -1245,7 +1243,8 @@ export async function startServer() {
         (retrieval.resolution.intent === 'semantic' ||
           retrieval.resolution.intent === 'diagram')
       ) {
-        if (doc.pages.length > 0) {
+        const boundedSearch = isLowMemoryEnvironment() || doc.pages.length > 200;
+        if (!boundedSearch && doc.pages.length > 0) {
           ensureLocalVectorIndex({
             documentId: doc.id,
             subjectCode: doc.subjectCode,
@@ -1256,6 +1255,7 @@ export async function startServer() {
           query: searchQuery,
           documentId: doc.id,
           limit: mode === 'tutor' ? 8 : 6,
+          localChunks: boundedSearch ? chunkDocumentPages(doc.id, doc.pages) : undefined,
           geminiClient: getGeminiClient(),
         }).catch(() => []);
         if (vectorHits.length > 0) {
@@ -1373,7 +1373,10 @@ export async function startServer() {
       const stageARejected: RejectedFigureRecord[] = [];
 
       const diagramQuery = retrieval.resolution.isNavigationCommand ? query : searchQuery;
-      if (fs.existsSync(storedPdfPath)) {
+      const requestedPage = retrieval.resolution.requestedPdfPage;
+      const needsDiagram = wantsVisualDiagram || retrieval.resolution.requestedFigureLabel ||
+        retrieval.chunks.some(chunk => chunk.contentType === 'diagram' || chunk.diagramUrl);
+      if (fs.existsSync(storedPdfPath) && (needsDiagram || !isLowMemoryEnvironment())) {
         const unprocessedPages = findUnprocessedDiagramPagesForQuery(
           diagramQuery,
           doc,
@@ -1393,14 +1396,17 @@ export async function startServer() {
             }
           }
         }
+        if (requestedPage) {
+          for (let i = unprocessedPages.length - 1; i >= 0; i--) {
+            if (unprocessedPages[i] !== requestedPage) unprocessedPages.splice(i, 1);
+          }
+        }
         candidatePagesFound = unprocessedPages.length;
         if (unprocessedPages.length > 0) {
           try {
-            const pdfBuffer = fs.readFileSync(storedPdfPath);
             const onDemand = await extractFiguresForDocumentPages({
               docId: doc.id,
               pdfPath: storedPdfPath,
-              pdfBuffer,
               pages: doc.pages,
               targetPages: unprocessedPages,
               geminiClient: getGeminiClient(),
@@ -2019,6 +2025,18 @@ export async function startServer() {
       : 'textbook') as AcademicDocument['category'];
   }
 
+  async function readUploadInput(filePath: string, size: number) {
+    if (size < 8 * 1024 * 1024) return fs.promises.readFile(filePath);
+    const file = await fs.promises.open(filePath, 'r');
+    try {
+      const header = Buffer.alloc(1024);
+      await file.read(header, 0, header.length, 0);
+      return header;
+    } finally {
+      await file.close();
+    }
+  }
+
   async function finalizePdfDocumentIngestion(params: {
     owner: UserProfile;
     buffer: Buffer;
@@ -2403,7 +2421,8 @@ export async function startServer() {
     if (existing) {
       if (existing.ownerId !== req.body?.ownerId) return res.sendStatus(403);
       if (existing.result) return res.status(existing.result.status).json(existing.result.payload);
-      return res.status(202).json({ jobId: existing.jobId, page: existing.page, total: existing.total });
+      const status = existing.jobId ? getJob(existing.jobId)?.status : undefined;
+      return res.status(202).json({ jobId: existing.jobId, page: existing.page, total: existing.total, status });
     }
     const session: PendingPdfUpload | undefined = pendingPdfUploads.get(uploadId) ||
       (fs.existsSync(manifest) ? JSON.parse(fs.readFileSync(manifest, 'utf8')) : undefined);
@@ -2426,16 +2445,12 @@ export async function startServer() {
     type Job = NonNullable<ReturnType<typeof jobs.get>>;
     const job: Job = { ownerId: owner.id, page: 0, total: 0 };
     const background = session.expectedSize >= 8 * 1024 * 1024;
-    const runInQueue = background || isLowMemoryEnvironment();
+    const runInQueue = !phoneDemo && (background || isLowMemoryEnvironment());
     let activeCheckpoint: ((patch: Partial<{ status: 'queued' | 'running' | 'paused_memory' | 'completed' | 'failed', stage: string, processed: number, total: number, nextPage: number, error: string }>) => void) | undefined;
     let lastCheckpointPage = 0;
     const run = async () => {
       try {
-        let buffer: Buffer;
-        if (background) {
-          const file = await fs.promises.open(session.filePath, 'r');
-          try { buffer = Buffer.alloc(1024); await file.read(buffer, 0, 1024, 0) } finally { await file.close() }
-        } else buffer = await fs.promises.readFile(session.filePath);
+        const buffer = await readUploadInput(session.filePath, session.receivedBytes);
         const result = await finalizePdfDocumentIngestion({
           owner,
           onPage: (page, total) => {
@@ -2548,7 +2563,7 @@ export async function startServer() {
         }
 
         try {
-          const buf = file.buffer ?? fs.readFileSync(file.path);
+          const buf = file.buffer ?? await readUploadInput(file.path, file.size);
           const result = await finalizePdfDocumentIngestion({
             owner,
             buffer: buf,
@@ -2599,6 +2614,12 @@ export async function startServer() {
     const storedPdfPath = path.join(UPLOADS_DIR, `${doc.id}.pdf`);
     if (fs.existsSync(storedPdfPath)) {
       try {
+        if (fs.statSync(storedPdfPath).size >= 8 * 1024 * 1024) {
+          if (!getGeminiClient()) return res.status(503).json({error:'OCR is unavailable. Configure Gemini to retry scanned pages.'});
+          await ensureDocumentOcrProcessed(doc.id);
+          const remainingFailedPages = doc.ingestionJob.failedPages || [];
+          return res.json({ document: doc, recoveredPages: failedToRetry.length - remainingFailedPages.length, remainingFailedPages });
+        }
         const buffer = fs.readFileSync(storedPdfPath);
         const reExtracted = await extractPdfPagesWithOcr(buffer, {
           fileName: doc.originalFileName || `${doc.title}.pdf`,
@@ -3640,7 +3661,7 @@ export async function startServer() {
         const parsedYear = body.year ? Number(body.year) : null;
         let outcome;
         try {
-          const buf = file.buffer ?? fs.readFileSync(file.path);
+          const buf = file.buffer ?? await fs.promises.readFile(file.path);
           outcome = await uploadMissingSubjectPaper({
             selectedSubjectCode: req.params.code,
             fileBuffer: buf,
@@ -4778,10 +4799,9 @@ export async function startServer() {
     app.use(vite.middlewares);
   }
 
-  if (process.env.NODE_TEST_CONTEXT) return app;
   // Hydrate durable queue checkpoints from Neon PostgreSQL and register all single-concurrency handlers BEFORE accepting traffic
-  if (!phoneDemo) {
-    await hydrateJobsFromNeon().catch(() => undefined);
+  if (!phoneDemo && !process.env.NODE_TEST_CONTEXT) await hydrateJobsFromNeon().catch(() => undefined);
+  if (!phoneDemo || process.env.NODE_TEST_CONTEXT) {
     registerJobHandler('pdf_ingest', async (job, checkpoint) => {
       if (job.targetId.startsWith('upl-')) {
         const runner = pendingUploadRunners.get(job.targetId);
@@ -4897,6 +4917,7 @@ export async function startServer() {
       });
     });
   }
+  if (process.env.NODE_TEST_CONTEXT) return app;
   const host = process.env.NODE_ENV === 'production' ? '0.0.0.0' : '127.0.0.1';
   const server = app.listen(PORT, host, () => {
     console.log(`CampusConnect server listening on ${host}:${PORT}`);

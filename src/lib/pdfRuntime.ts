@@ -1,11 +1,12 @@
 import { execFile } from 'child_process';
 import fs from 'fs';
 import os from 'os';
+import {fileURLToPath} from 'node:url';
 import path from 'path';
 import { promisify } from 'util';
 
 const execFileAsync = promisify(execFile);
-const HELPER_PATH = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
+const HELPER_PATH = fileURLToPath(new URL('./pdfHelper.py', import.meta.url));
 
 let cachedPythonCmd: string | null = null;
 // eslint-disable-next-line @typescript-eslint/no-explicit-any
@@ -181,4 +182,23 @@ export async function cropCaptionedFigureViaPython(
   } catch {
     return false;
   }
+}
+
+
+export async function extractPageWords(pdfPath: string, page: number) {
+  const {stdout} = await execFileAsync(await resolvePythonBinary(), [
+    HELPER_PATH, 'words', pdfPath, String(page)
+  ], {timeout: 30000, maxBuffer: 4 * 1024 * 1024});
+  return JSON.parse(stdout) as {
+    width: number;
+    height: number;
+    words: Array<[number,number,number,number,string]>;
+  };
+}
+
+export async function readOcrSubset(pdfPath: string, pages: number[]) {
+  const {stdout} = await execFileAsync(await resolvePythonBinary(), [
+    HELPER_PATH, 'subset', pdfPath, pages.join(',')
+  ], {encoding:'buffer', timeout: 60000, maxBuffer: 16 * 1024 * 1024});
+  return stdout;
 }

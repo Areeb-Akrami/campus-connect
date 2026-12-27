@@ -100,20 +100,34 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
   const label = indexed?.printedLabel ?? indexed?.printedPage;
   const [matches,setMatches]=useState<number[]>([]);
   const [searching,setSearching]=useState(false);
+  const [pagesSearched,setPagesSearched]=useState(0);
   const [searchError,setSearchError]=useState('');
   const [searchQuery,setSearchQuery]=useState('');
   useEffect(()=>{
     let cancelled=false;
     setMatches([]);
+    setPagesSearched(0);
     setSearchError('');
     if(!pdf || !searchQuery){setSearching(false);return}
     setSearching(true);
     void (async()=>{
       try{
+        const needle=searchQuery.toLowerCase();
+        const found:number[]=[];
         for(let n=1;n<=pdf.numPages && !cancelled;n++){
           const p=await pdf.getPage(n);
-          const text=(await p.getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');
-          if(!cancelled && text.toLowerCase().includes(searchQuery.toLowerCase()))setMatches(old=>[...old,n]);
+          if(cancelled)break;
+          try {
+            const text=(await p.getTextContent()).items.map(item=>'str' in item?item.str:'').join(' ');
+            if(text.toLowerCase().includes(needle))found.push(n);
+          } finally {
+            p.cleanup();
+          }
+          if(!cancelled && (n%12===0 || n===pdf.numPages)){
+            setMatches([...found]);
+            setPagesSearched(n);
+            await new Promise(resolve=>setTimeout(resolve,0));
+          }
         }
       }catch{if(!cancelled)setSearchError('Search stopped before all pages were checked.')}
       finally{if(!cancelled)setSearching(false)}
@@ -168,7 +182,9 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
       const availableHeight=Math.max(1,(host.current?.clientHeight ?? 0)-16);
       const scale=(fit==='page'?Math.min(fitWidth,availableHeight/native.height):fit==='width'?fitWidth:1)*zoom/100;
       const css = p.getViewport({ scale });
-      const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(32000000 / (css.width * css.height)));
+      // Cap RGBA backing storage at 24 MiB on narrow screens and 48 MiB on desktop.
+      const maxPixels = (window.innerWidth < 1024 ? 6 : 12) * 1024 * 1024;
+      const dpr = Math.min(window.devicePixelRatio || 1, Math.sqrt(maxPixels / (css.width * css.height)), 8192/css.width, 8192/css.height);
       const viewport = p.getViewport({ scale: scale * dpr });
       canvas.width = Math.ceil(viewport.width);
       canvas.height = Math.ceil(viewport.height);
@@ -178,7 +194,7 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
       await task.promise;
       if (!disposed) { setRendered(page); p.cleanup(); }
     }).catch(() => { if (!disposed) setError('Unable to display PDF p.' + page); });
-    return () => { disposed = true; task?.cancel(); canvas.remove(); };
+    return () => { disposed = true; task?.cancel(); canvas.remove(); canvas.width=canvas.height=0; };
   }, [pdf, page, fit, width, zoom]);
 
   useEffect(() => {
@@ -226,12 +242,13 @@ export function TextbookCanvas({ doc, page, jump, highlight, dismiss, onSnip }: 
         onClick={()=>{setFit('page');setZoom(100)}}>Fit page</button>
       <form className="flex min-w-0 flex-1 gap-1" onSubmit={e=>{e.preventDefault();setSearchQuery(query.trim())}}>
         <input type="search" className="min-w-0 flex-1 rounded border border-stone-400/40 p-1.5" placeholder="Find in original PDF"
-          aria-label="Find in textbook" value={query} onChange={e=>{setQuery(e.target.value);if(!e.target.value)setSearchQuery('')}}/>
+          aria-label="Find in textbook" value={query} onChange={e=>{setQuery(e.target.value);setSearchQuery('')}}/>
         <button disabled={!pdf}>Find</button>
       </form>
     </div>
     {searchQuery && <div className="flex gap-2 overflow-x-auto p-2 text-xs shrink-0">
-      {searching && <span role="status">Searching PDF…</span>}
+      {searching && <><span role="status" className="whitespace-nowrap">Searching {pagesSearched}/{total}</span>
+        <button type="button" onClick={()=>setSearchQuery('')}>Stop</button></>}
       {searchError && <span role="status">{searchError}</span>}
       {!searching && !searchError && !matches.length && 'No text matches in the original PDF.'}
       {matches.map(n=><button className="whitespace-nowrap underline" key={n} onClick={()=>go(n)}>PDF p.{n}</button>)}
@@ -281,9 +298,10 @@ function Thumbnail({pdf,page}:{pdf:pdfjsLib.PDFDocumentProxy;page:number}){
       canvas.width=Math.ceil(viewport.width);
       canvas.height=Math.ceil(viewport.height);
       task=p.render({canvas,viewport});
-      return task.promise;
+      return task.promise.finally(()=>p.cleanup());
     }).catch(()=>{});
-    return ()=>{cancelled=true;task?.cancel()};
+    const canvas=ref.current;
+    return ()=>{cancelled=true;task?.cancel();if(canvas)canvas.width=canvas.height=0};
   },[pdf,page]);
   return <canvas ref={ref} aria-hidden="true" className="mx-auto max-w-full bg-white"/>;
 }

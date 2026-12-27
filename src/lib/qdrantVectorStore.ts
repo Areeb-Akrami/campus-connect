@@ -112,7 +112,7 @@ export function computeDeterministic384Embedding(text: string, dims = DEFAULT_VE
   const norm = Math.sqrt(normSq);
   if (norm > 0) {
     for (let i = 0; i < dims; i += 1) {
-      vec[i] = Number((vec[i] / norm).toFixed(6));
+      if (vec[i] !== 0) vec[i] = Number((vec[i] / norm).toFixed(6));
     }
   }
   return vec;
@@ -487,14 +487,18 @@ export async function searchDocumentVectors(params: {
   query: string;
   documentId: string;
   limit?: number;
+  localChunks?: DocumentChunk[];
   geminiClient: GoogleGenAI | null;
 }): Promise<VectorSearchHit[]> {
   const limit = Math.max(1, Math.min(20, params.limit ?? 6));
-  const { vector } = await generateTextEmbedding384(params.query, params.geminiClient);
 
   const cfg = getQdrantConfig();
+  const embedding = cfg.url || !params.localChunks
+    ? await generateTextEmbedding384(params.query, params.geminiClient)
+    : undefined;
   if (cfg.url) {
     try {
+      const { vector } = embedding!;
       const searchRes = await fetch(
         `${cfg.url}/collections/${encodeURIComponent(cfg.collection)}/points/search`,
         {
@@ -529,6 +533,24 @@ export async function searchDocumentVectors(params: {
     }
   }
 
+  // Keep only the best hits instead of materializing a whole book of JS vectors.
+  if (params.localChunks) {
+    const queryVector = computeDeterministic384Embedding(params.query);
+    const hits: VectorSearchHit[] = [];
+    for (let i = 0; i < params.localChunks.length; i++) {
+      if (i && i % 100 === 0) await new Promise<void>(resolve => setImmediate(resolve));
+      const chunk = params.localChunks[i];
+      const vector = computeDeterministic384Embedding([chunk.heading, chunk.chapter, chunk.text].join('\n'));
+      const score = Number(cosineSimilarity(queryVector, vector).toFixed(4));
+      if (score <= 0.15 || (hits.length === limit && score <= hits[limit-1].score)) continue;
+      hits.push({chunk,score,source:'local_vector_cache'});
+      hits.sort((a,b) => b.score-a.score);
+      if (hits.length > limit) hits.pop();
+    }
+    return hits;
+  }
+
+  const { vector } = embedding!;
   // Local vector cache cosine fallback (in-memory cached by mtime+size)
   const vecPath = getLocalVectorPath(params.documentId);
   if (!vecPath || !fs.existsSync(vecPath)) return [];

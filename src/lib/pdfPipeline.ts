@@ -1,7 +1,7 @@
 import crypto from 'crypto';
 import { GoogleGenAI, ThinkingLevel } from '@google/genai';
 import { PDFDocument } from 'pdf-lib';
-import { loadPdfJsLazy, extractPdfPagesFromBufferViaPython } from './pdfRuntime.ts';
+import { readOcrSubset, loadPdfJsLazy, extractPdfPagesFromBufferViaPython } from './pdfRuntime.ts';
 import {
   hasPdfMagicBytes,
   INVALID_PDF_FORMAT_MESSAGE,
@@ -663,27 +663,27 @@ export interface BatchOcrPageResult {
  */
 export async function ocrScannedPageBatch(params: {
   ai: GoogleGenAI;
-  pdfBuffer: Buffer;
+  pdfBuffer?: Buffer;
+  pdfPath?: string;
   pdfPages: number[];
   totalPages: number;
   printedPageOffset?: number;
   srcDoc?: PDFDocument;
 }): Promise<BatchOcrPageResult[]> {
   if (params.pdfPages.length === 0) return [];
-  const srcDoc =
-    params.srcDoc ?? (await PDFDocument.load(params.pdfBuffer, { ignoreEncryption: false }));
-  const subDoc = await PDFDocument.create();
-  const validIndices = params.pdfPages
-    .filter((p) => p >= 1 && p <= srcDoc.getPageCount())
-    .map((p) => p - 1);
-  if (validIndices.length === 0) return [];
-
-  const copied = await subDoc.copyPages(srcDoc, validIndices);
-  for (const p of copied) subDoc.addPage(p);
-  const subBytes = await subDoc.save();
-  const subBase64 = Buffer.from(subBytes).toString('base64');
-  const mappedPages = validIndices.map((idx) => idx + 1);
-
+  const mappedPages = params.pdfPages.filter(p => p >= 1 && p <= params.totalPages);
+  if (!mappedPages.length) return [];
+  let subBase64: string;
+  if (params.pdfPath) {
+    subBase64 = (await readOcrSubset(params.pdfPath, mappedPages)).toString('base64');
+  } else {
+    if (!params.pdfBuffer && !params.srcDoc) throw new Error('Missing OCR source');
+    const srcDoc = params.srcDoc ?? await PDFDocument.load(params.pdfBuffer!);
+    const subDoc = await PDFDocument.create();
+    const pages = await subDoc.copyPages(srcDoc, mappedPages.map(page => page - 1));
+    for (const page of pages) subDoc.addPage(page);
+    subBase64 = Buffer.from(await subDoc.save()).toString('base64');
+  }
   const prompt = `This attached PDF contains exactly ${mappedPages.length} pages in sequence (index 1 to ${mappedPages.length}).
 For EACH page in order from 1 to ${mappedPages.length}, return a JSON object with:
 - pageIndex: integer (1 to ${mappedPages.length})

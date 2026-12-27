@@ -94,12 +94,17 @@ export function computeSimpleHash(content: string): string {
 export function chunkDocumentPages(
   documentId: string,
   pages: TextbookPage[],
-  embeddingModelVersion = 'all-MiniLM-L6-v2:v1'
+  embeddingModelVersion = 'all-MiniLM-L6-v2:v1',
+  includePage?: (page: TextbookPage) => boolean
 ): DocumentChunk[] {
   const chunks: DocumentChunk[] = [];
   let seq = 1;
 
   for (const page of pages) {
+    if (includePage && !includePage(page)) {
+      seq += page.passages.length;
+      continue;
+    }
     for (const passage of page.passages) {
       const tableText = passage.tableRows
         ? '\n' + passage.tableRows.map((row) => row.join(' | ')).join('\n')
@@ -427,8 +432,8 @@ interface CachedChunkIndex {
       headingNorm: string;
       chapterNorm: string;
       bodyNorm: string;
-      headingTokens: Set<string>;
-      bodyTokens: Set<string>;
+      headingTokens: string;
+      bodyTokens: string;
       isExercise: boolean;
       isExample: boolean;
     }
@@ -458,6 +463,10 @@ function getOrBuildChunkIndex(
   const cached = chunkIndexCache.get(doc.id);
   if (cached && cached.signature === sig) return cached;
 
+  // Evict the previous large book before building its replacement.
+  if (doc.pages.length > 200 || [...chunkIndexCache.values()].some(item => item.pageByNum.size > 200)) {
+    chunkIndexCache.clear();
+  }
   const chunks = chunkDocumentPages(doc.id, doc.pages);
   const pageByNum = new Map<number, TextbookPage>();
   const chunksByPage = new Map<number, DocumentChunk[]>();
@@ -487,7 +496,11 @@ function getOrBuildChunkIndex(
   }
 
   const chunkMeta = new Map<string, CachedChunkIndex['chunkMeta'] extends Map<string, infer V> ? V : never>();
-  const pageTokensMap = new Map<number, Set<string>>();
+  // Chunks are emitted in page order. Keep just one page's unique tokens for IDF.
+  const stemDf = new Map<string, number>();
+  const pageTokens = new Set<string>();
+  let activePage: number | undefined;
+  let contentPageCount = 0;
 
   for (const chunk of chunks) {
     const existingList = chunksByPage.get(chunk.pdfPage);
@@ -504,31 +517,29 @@ function getOrBuildChunkIndex(
       headingNorm,
       chapterNorm,
       bodyNorm,
-      headingTokens,
-      bodyTokens,
+      // Space delimiters preserve whole-token lookup without thousands of retained Sets.
+      headingTokens: ' ' + [...headingTokens].join(' ') + ' ',
+      bodyTokens: ' ' + [...bodyTokens].join(' ') + ' ',
       isExercise: isExerciseOrProblemChunk(chunk),
       isExample: isExampleChunk(chunk),
     });
 
     if (!nonContentPages.has(chunk.pdfPage)) {
-      let pageSet = pageTokensMap.get(chunk.pdfPage);
-      if (!pageSet) {
-        pageSet = new Set<string>();
-        pageTokensMap.set(chunk.pdfPage, pageSet);
+      if (chunk.pdfPage !== activePage) {
+        pageTokens.clear();
+        activePage = chunk.pdfPage;
+        contentPageCount++;
       }
-      for (const t of bodyTokens) pageSet.add(t);
-    }
-  }
-
-  const stemDf = new Map<string, number>();
-  for (const tokenSet of pageTokensMap.values()) {
-    for (const tok of tokenSet) {
-      stemDf.set(tok, (stemDf.get(tok) || 0) + 1);
+      for (const token of bodyTokens) {
+        if (pageTokens.has(token)) continue;
+        pageTokens.add(token);
+        stemDf.set(token, (stemDf.get(token) || 0) + 1);
+      }
     }
   }
 
   const contentChunks = chunks.filter((c) => !nonContentPages.has(c.pdfPage));
-  const totalContentPages = Math.max(1, pageTokensMap.size);
+  const totalContentPages = Math.max(1, contentPageCount);
 
   const built: CachedChunkIndex = {
     signature: sig,
@@ -565,10 +576,27 @@ function countOccurrences(haystack: string, token: string): number {
   return (haystack.match(pat) || []).length;
 }
 
+function compilePhraseTests(queryPhrases: string[]) {
+  const tests: Array<(text: string) => boolean> = [];
+  for (const phrase of queryPhrases) {
+    const parts = phrase.split(/[\s-]+/).filter(Boolean).map(escapeRegex);
+    if (parts.length === 0) continue;
+    const pat = new RegExp(`\\b${parts.join('[\\s-]+')}\\b`, 'i');
+    // Match singular/plural variant of the last word too (e.g. "network topologies" -> "network topology")
+    const lastPart = phrase.split(/[\s-]+/).filter(Boolean).at(-1) || '';
+    const lastStem = stemToken(lastPart);
+    const stemParts = parts.slice(0, -1).concat(lastStem ? [escapeRegex(lastStem) + '[a-z]{0,3}'] : []);
+    const stemPat = stemParts.length >= 2 ? new RegExp(`\\b${stemParts.join('[\\s-]+')}\\b`, 'i') : null;
+    const testPat = (txt: string) => pat.test(txt) || Boolean(stemPat && stemPat.test(txt));
+    tests.push(testPat);
+  }
+  return tests;
+}
+
 function scoreChunk(
   chunk: DocumentChunk,
   queryTokens: string[],
-  queryPhrases: string[],
+  phraseTests: ReturnType<typeof compilePhraseTests>,
   index: CachedChunkIndex,
   boostDiagram: boolean,
   asksComparison: boolean,
@@ -590,10 +618,10 @@ function scoreChunk(
     const idf = getIdf(index, token);
     totalWeight += idf;
 
-    const inHeadingExact = meta.headingTokens.has(token);
-    const inHeadingStem = !inHeadingExact && stem.length > 1 && meta.headingTokens.has(stem);
-    const inBodyExact = meta.bodyTokens.has(token);
-    const inBodyStem = !inBodyExact && stem.length > 1 && meta.bodyTokens.has(stem);
+    const inHeadingExact = meta.headingTokens.includes(' ' + token + ' ');
+    const inHeadingStem = !inHeadingExact && stem.length > 1 && meta.headingTokens.includes(' ' + stem + ' ');
+    const inBodyExact = meta.bodyTokens.includes(' ' + token + ' ');
+    const inBodyStem = !inBodyExact && stem.length > 1 && meta.bodyTokens.includes(' ' + stem + ' ');
     const inChapter =
       meta.chapterNorm.includes(token) || (stem.length > 3 && meta.chapterNorm.includes(stem));
 
@@ -624,17 +652,7 @@ function scoreChunk(
   }
 
   // Dynamic phrase / hyphenated-term boost (subject-agnostic across all textbooks)
-  for (const phrase of queryPhrases) {
-    const parts = phrase.split(/[\s-]+/).filter(Boolean).map(escapeRegex);
-    if (parts.length === 0) continue;
-    const pat = new RegExp(`\\b${parts.join('[\\s-]+')}\\b`, 'i');
-    // Match singular/plural variant of the last word too (e.g. "network topologies" -> "network topology")
-    const lastPart = phrase.split(/[\s-]+/).filter(Boolean).at(-1) || '';
-    const lastStem = stemToken(lastPart);
-    const stemParts = parts.slice(0, -1).concat(lastStem ? [escapeRegex(lastStem) + '[a-z]{0,3}'] : []);
-    const stemPat = stemParts.length >= 2 ? new RegExp(`\\b${stemParts.join('[\\s-]+')}\\b`, 'i') : null;
-    const testPat = (txt: string) => pat.test(txt) || Boolean(stemPat && stemPat.test(txt));
-
+  for (const testPat of phraseTests) {
     if (testPat(meta.headingNorm)) {
       score += 7.5;
     } else if ((!isVisionDiagramChunk || boostDiagram) && testPat(meta.bodyNorm)) {
@@ -752,8 +770,15 @@ export function retrieveEvidence(
     currentPdfPage,
     totalPdfPages: activeDocument.totalPdfPages || activeDocument.pages.length,
   });
-  const index = getOrBuildChunkIndex(activeDocument);
-  const allChunks = index.chunks;
+  // Explicit page requests need no global vocabulary or scoring metadata.
+  const exact = ['exact_pdf_page','exact_printed_page','page_range'].includes(resolution.intent);
+  const index = exact ? undefined : getOrBuildChunkIndex(activeDocument);
+  const allChunks = index?.chunks ?? chunkDocumentPages(activeDocument.id, activeDocument.pages, undefined, page => {
+    if (resolution.intent === 'exact_pdf_page') return page.pdfPage === resolution.requestedPdfPage;
+    if (resolution.intent === 'exact_printed_page') return page.printedPage === resolution.requestedPrintedPage;
+    const range = resolution.requestedRange;
+    return !!range && page.pdfPage >= range[0] && page.pdfPage <= range[1];
+  });
   const queryTokens = tokenizeRaw(query);
   const queryPhrases = buildQueryPhrases(query);
   const asksComparison = /\b(compare|comparison|versus|vs\.?|difference|differences|differentiate|distinguish|contrast)\b/i.test(
@@ -814,6 +839,8 @@ export function retrieveEvidence(
       };
     }
     matched = inRange.slice(0, Math.max(6, maxChunks)).map((chunk) => ({ chunk, score: 0.95 }));
+  } else if (!index) {
+    return {resolution,chunks:[],citations:[]};
   } else if (resolution.intent === 'chapter' && resolution.requestedChapter) {
     const needle = resolution.requestedChapter.toLowerCase();
     const inChapter = index.contentChunks.filter((c) => c.chapter.toLowerCase().includes(needle));
@@ -891,7 +918,7 @@ export function retrieveEvidence(
   }
 
   // General semantic / IDF-ranked retrieval across the ENTIRE uploaded textbook
-  if (matched.length === 0) {
+  if (matched.length === 0 && index) {
     const boostDiagram = resolution.intent === 'diagram';
     const normalizedQueryLower = normalizeHyphenSpacing(query);
     const hasDeicticPageRef =
@@ -938,12 +965,13 @@ export function retrieveEvidence(
       }
     }
 
+    const phraseTests = compilePhraseTests(effectivePhrases);
     const scored = index.contentChunks
       .map((chunk) => {
         let s = scoreChunk(
           chunk,
           effectiveTokens,
-          effectivePhrases,
+          phraseTests,
           index,
           boostDiagram,
           asksComparison,

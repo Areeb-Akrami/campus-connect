@@ -1,9 +1,10 @@
+import { fileURLToPath } from 'node:url';
 import { execFile } from 'child_process';
 import fs from 'fs';
 import path from 'path';
 import { promisify } from 'util';
 import { GoogleGenAI, ThinkingLevel, Type } from '@google/genai';
-import { loadPdfJsLazy, resolvePythonBinary } from './pdfRuntime.ts';
+import { extractPageWords, loadPdfJsLazy, resolvePythonBinary } from './pdfRuntime.ts';
 import {
   classifyPdfPageType,
   isExerciseOrQuizPage,
@@ -264,7 +265,7 @@ export async function renderPdfPageToPng(
   dpi = DEFAULT_RENDER_DPI
 ): Promise<{ width: number; height: number }> {
   fs.mkdirSync(path.dirname(outPngPath), { recursive: true });
-  const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
+  const scriptPath = fileURLToPath(new URL('./pdfHelper.py', import.meta.url));
   try {
     const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
@@ -302,7 +303,7 @@ export async function renderPdfPageToPng(
 export async function getImageDimensions(
   imagePath: string
 ): Promise<{ width: number; height: number }> {
-  const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
+  const scriptPath = fileURLToPath(new URL('./pdfHelper.py', import.meta.url));
   try {
     const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(pyBin, [scriptPath, 'dims', imagePath], {
@@ -732,7 +733,7 @@ interface PositionedLine {
  * Requires explicit standalone `Figure X.Y` / `Fig. X.Y` captions AND Stage A validation.
  */
 async function detectFiguresFromPdfLayout(params: {
-  pdfBuffer: Buffer;
+  pdfPath: string;
   pngPath: string;
   imgWidth: number;
   imgHeight: number;
@@ -741,97 +742,55 @@ async function detectFiguresFromPdfLayout(params: {
 }): Promise<{ figures: RawDetectedFigure[]; rejected: RejectedFigureRecord[] }> {
   const lines: PositionedLine[] = [];
 
-  // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  let pdfDoc: any = null;
-  try {
-    const pdfjsLib = await loadPdfJsLazy();
-    pdfDoc = await pdfjsLib.getDocument({
-      data: new Uint8Array(params.pdfBuffer),
-      useSystemFonts: true,
-      disableFontFace: true,
-      verbosity: 0,
-    }).promise;
-    const page = await pdfDoc.getPage(params.pdfPage);
-    try {
-      const viewport = page.getViewport({ scale: 1 });
-      const pageW = Math.max(1, viewport.width);
-      const pageH = Math.max(1, viewport.height);
-
-      const textContent = await page.getTextContent();
-      const rawItems: Array<{
-        str: string;
-        x: number;
-        y: number;
-        w: number;
-        h: number;
-      }> = [];
-
-      for (const raw of textContent.items || []) {
-        if (!raw || typeof raw !== 'object' || !('str' in raw)) continue;
-        const it = raw as { str?: string; transform?: number[]; width?: number; height?: number };
-        const str = (it.str || '').trim();
-        if (!str) continue;
-        const tr = Array.isArray(it.transform) ? it.transform : [1, 0, 0, 1, 0, 0];
-        const x = Number(tr[4]) || 0;
-        const y = Number(tr[5]) || 0;
-        const h = Math.abs(Number(it.height) || Number(tr[3]) || 10);
-        const w = Math.abs(Number(it.width) || str.length * h * 0.5);
-        rawItems.push({ str, x, y, w, h });
-      }
-
-      const grouped: Array<{
-        y: number;
-        xMin: number;
-        xMax: number;
-        h: number;
-        items: typeof rawItems;
-      }> = [];
-      rawItems.sort((a, b) => b.y - a.y || a.x - b.x);
-      for (const item of rawItems) {
-        const match = grouped.find(
-          (g) => Math.abs(g.y - item.y) <= 4 && item.x - g.xMax < pageW * 0.14
-        );
-        if (match) {
-          match.items.push(item);
-          match.xMin = Math.min(match.xMin, item.x);
-          match.xMax = Math.max(match.xMax, item.x + item.w);
-          match.h = Math.max(match.h, item.h);
-        } else {
-          grouped.push({
-            y: item.y,
-            xMin: item.x,
-            xMax: item.x + item.w,
-            h: item.h,
-            items: [item],
-          });
-        }
-      }
-
-      for (const g of grouped) {
-        g.items.sort((a, b) => a.x - b.x);
-        const text = normalizeTextbookText(
-          g.items
-            .map((i) => i.str)
-            .join(' ')
-            .replace(/\s{2,}/g, ' ')
-            .trim()
-        );
-        if (!text) continue;
-        lines.push({
-          text,
-          yNorm: Math.max(0, Math.min(1000, Math.round(((pageH - g.y) / pageH) * 1000))),
-          xMinNorm: Math.max(0, Math.min(1000, Math.round((g.xMin / pageW) * 1000))),
-          xMaxNorm: Math.max(0, Math.min(1000, Math.round((g.xMax / pageW) * 1000))),
-          heightNorm: Math.max(8, Math.round((g.h / pageH) * 1000)),
-        });
-      }
-    } finally {
-      if (typeof page.cleanup === 'function') page.cleanup();
+  const {width:pageW, height:pageH, words} = await extractPageWords(params.pdfPath, params.pdfPage);
+  const rawItems = words.map(([x,top,right,bottom,str]) => ({
+    str, x, y:pageH-bottom, w:right-x, h:bottom-top,
+  }));
+  const grouped: Array<{
+    y: number;
+    xMin: number;
+    xMax: number;
+    h: number;
+    items: typeof rawItems;
+  }> = [];
+  rawItems.sort((a, b) => b.y - a.y || a.x - b.x);
+  for (const item of rawItems) {
+    const match = grouped.find(
+      (g) => Math.abs(g.y - item.y) <= 4 && item.x - g.xMax < pageW * 0.14
+    );
+    if (match) {
+      match.items.push(item);
+      match.xMin = Math.min(match.xMin, item.x);
+      match.xMax = Math.max(match.xMax, item.x + item.w);
+      match.h = Math.max(match.h, item.h);
+    } else {
+      grouped.push({
+        y: item.y,
+        xMin: item.x,
+        xMax: item.x + item.w,
+        h: item.h,
+        items: [item],
+      });
     }
-  } finally {
-    if (pdfDoc && typeof pdfDoc.destroy === 'function') {
-      await pdfDoc.destroy().catch(() => undefined);
-    }
+  }
+
+  for (const g of grouped) {
+    g.items.sort((a, b) => a.x - b.x);
+    const text = normalizeTextbookText(
+      g.items
+        .map((i) => i.str)
+        .join(' ')
+        .replace(/\s{2,}/g, ' ')
+        .trim()
+    );
+    if (!text) continue;
+    lines.push({
+      text,
+      yNorm: Math.max(0, Math.min(1000, Math.round(((pageH - g.y) / pageH) * 1000))),
+      xMinNorm: Math.max(0, Math.min(1000, Math.round((g.xMin / pageW) * 1000))),
+      xMaxNorm: Math.max(0, Math.min(1000, Math.round((g.xMax / pageW) * 1000))),
+      heightNorm: Math.max(8, Math.round((g.h / pageH) * 1000)),
+    });
   }
 
   lines.sort((a, b) => a.yNorm - b.yNorm || a.xMinNorm - b.xMinNorm);
@@ -992,7 +951,7 @@ async function refineBboxWithImageTrim(
   const w = Math.max(10, Math.min(imgW - x, Math.ceil(((coarse[3] - coarse[1]) / 1000) * imgW)));
   const h = Math.max(10, Math.min(imgH - y, Math.ceil(((coarse[2] - coarse[0]) / 1000) * imgH)));
 
-  const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
+  const scriptPath = fileURLToPath(new URL('./pdfHelper.py', import.meta.url));
   try {
     const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
@@ -1083,7 +1042,7 @@ export async function cropFigureFromPng(params: {
 
   fs.mkdirSync(path.dirname(params.outFigurePath), { recursive: true });
 
-  const scriptPath = path.resolve(process.cwd(), 'src', 'lib', 'pdfHelper.py');
+  const scriptPath = fileURLToPath(new URL('./pdfHelper.py', import.meta.url));
   try {
     const pyBin = await resolvePythonBinary();
     const { stdout } = await execFileAsync(
@@ -1171,7 +1130,7 @@ export interface PageExtractionResult {
 export async function extractFiguresForDocumentPages(params: {
   docId: string;
   pdfPath: string;
-  pdfBuffer: Buffer;
+  pdfBuffer?: Buffer;
   pages: TextbookPage[];
   targetPages: number[];
   geminiClient: GoogleGenAI | null;
@@ -1261,7 +1220,7 @@ export async function extractFiguresForDocumentPages(params: {
     // Never override an explicit Vision verdict of [] ("no diagrams on this page")!
     if (!visionSucceeded) {
       const layoutOut = await detectFiguresFromPdfLayout({
-        pdfBuffer: params.pdfBuffer,
+        pdfPath: params.pdfPath,
         pngPath: pagePngPath,
         imgWidth,
         imgHeight,
@@ -1332,7 +1291,7 @@ export async function extractFiguresForDocumentPages(params: {
     processedPages.push(pdfPage);
   };
 
-  const concurrency = 4;
+  const concurrency = process.env.RENDER === 'true' || process.env.LOW_MEMORY_MODE === '1' ? 1 : 4;
   for (let i = 0; i < params.targetPages.length; i += concurrency) {
     const batch = params.targetPages.slice(i, i + concurrency);
     await Promise.all(batch.map((pdfPage) => processSinglePage(pdfPage)));

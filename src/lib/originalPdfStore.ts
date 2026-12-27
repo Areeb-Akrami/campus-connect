@@ -36,6 +36,38 @@ function evictDocCache(id:string){
   for(const k of partCache.keys())if(k.startsWith(prefix))partCache.delete(k);
 }
 
+// PDF.js often requests overlapping ranges. Share the database read and bound
+// simultaneous decoding of PostgreSQL binary data across all viewers.
+const inFlight = new Map<string, Promise<Buffer>>();
+const waiting: Array<() => void> = [];
+let activeReads = 0;
+async function loadPart(id:string, part:number):Promise<Buffer>{
+  const key = id+':'+part;
+  const cached = getCachedPart(key);
+  if(cached)return cached;
+  const pending = inFlight.get(key);
+  if(pending)return pending;
+  const read = (async()=>{
+    if(activeReads >= 2)await new Promise<void>(resolve=>waiting.push(resolve));
+    else activeReads++;
+    try {
+      const pool=getNeonPool();
+      if(!pool)throw Error('PDF storage is unavailable.');
+      // Avoid the default bytea hex format, which doubles wire and string sizes.
+      const row=(await pool.query("SELECT encode(bytes,'base64') AS data FROM cc_original_pdf_parts WHERE id=$1 AND part=$2",[id,part])).rows[0];
+      if(!row)throw Error('Missing PDF storage part.');
+      const bytes=Buffer.from(row.data,'base64');
+      setCachedPart(key,bytes);
+      return bytes;
+    }finally{
+      const next=waiting.shift();
+      if(next)next();else activeReads--;
+    }
+  })();
+  inFlight.set(key,read);
+  try{return await read}finally{inFlight.delete(key)}
+}
+
 export async function saveOriginalPdf(id:string,file:string){
   evictDocCache(id);
   if(getS3Client()){
@@ -111,13 +143,8 @@ export async function serveStoredOriginal(req:Request,res:Response,id:string){
   if(match)res.set('Content-Range',`bytes ${start}-${end}/${size}`);
   if(req.method==='HEAD')return res.end();
   for(let part=Math.floor(start/partSize);part<=Math.floor(end/partSize) && !res.destroyed;part++){
-    const key=id+':'+part;
-    let bytes=getCachedPart(key);
-    if(!bytes){
-      bytes=(await pool.query('SELECT bytes FROM cc_original_pdf_parts WHERE id=$1 AND part=$2',[id,part])).rows[0]?.bytes as Buffer|undefined;
-      if(!bytes)throw Error('Missing PDF storage part.');
-      setCachedPart(key,bytes);
-    }
+    const bytes=await loadPart(id,part);
+    if(res.destroyed)return;
     const offset=part*partSize;
     if(!res.write(bytes.subarray(Math.max(0,start-offset),end-offset+1))){
       const controller=new AbortController();
